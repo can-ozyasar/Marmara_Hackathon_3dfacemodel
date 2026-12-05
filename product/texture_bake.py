@@ -296,12 +296,26 @@ def bake_multiview_texture(
     # FLAME UV atlasında sol/sağ göz küreleri üst köşe adalarındadır: yan açıların göz kapağı
     # derisini iris/sklera üzerine sızdırmasını engellemek için işaretlenir.
     is_eyeball_tex = (tex_uv[:, 1] > 0.835) & ((tex_uv[:, 0] < 0.15) | (tex_uv[:, 0] > 0.85))
-    has_front_cam = any(
-        str(c.get("kind", "")) == "front" and ( Path(inputs_dir) / str(c["image"]) ).is_file()
-        for c in cameras
-    )
-    n_tex = tex_pos.shape[0]
     in_root = Path(inputs_dir)
+    # 3D kamera merkezinden (+z kosinüsü) gerçek ön fotoğrafı otomatik tanı (zaman damgalı
+    # 10 açılı çekimlerde dosya adına bağlı kalmadan en dik ön kareyi seçer!)
+    front_cam_img: Optional[str] = None
+    best_front_score = -1.0
+    for c in cameras:
+        if not (in_root / str(c["image"])).is_file():
+            continue
+        if str(c.get("kind", "video")) == "video":
+            continue
+        Rc = np.asarray(c["R"], dtype=np.float64)
+        tc = np.asarray(c["t"], dtype=np.float64).reshape(3)
+        cc = -Rc.T @ tc
+        f_cos = float(cc[2] / max(np.linalg.norm(cc), 1e-9))
+        # Açıkça "front" etiketli ve gerçekten öne bakan kameraya ufak öncelik
+        score = f_cos + (0.05 if str(c.get("kind", "")) == "front" else 0.0)
+        if f_cos > 0.82 and score > best_front_score:
+            best_front_score = score
+            front_cam_img = str(c["image"])
+    n_tex = tex_pos.shape[0]
 
     # ------------------------------------------------------------------ 1. Görüş başına örnekleme
     views: List[Dict[str, Any]] = []
@@ -358,13 +372,15 @@ def bake_multiview_texture(
         nd = np.clip(ndotv[vis_idx], 0.0, 1.0)
         ang_w = np.power(nd, float(angle_power)) * _smoothstep(0.15, 0.35, nd)
         ba_mult = 1.0 if bool(cam.get("ba_refined", True)) else 0.30
-        w_view = (ang_w * border_w * _KIND_BOOST.get(kind, 1.0) * ba_mult).astype(np.float64)
-        if has_front_cam and kind != "front":
+        is_true_front = front_cam_img is not None and str(cam["image"]) == front_cam_img
+        eff_kind = "front" if is_true_front else kind
+        w_view = (ang_w * border_w * _KIND_BOOST.get(eff_kind, 1.0) * ba_mult).astype(np.float64)
+        if front_cam_img is not None and not is_true_front:
             eb_sub = is_eyeball_tex[vis_idx]
             if np.any(eb_sub):
                 w_view[eb_sub] *= 0.015
 
-        views.append({"idx": vis_idx, "col": sampled, "w": w_view, "kind": kind})
+        views.append({"idx": vis_idx, "col": sampled, "w": w_view, "kind": eff_kind})
 
     if not views:
         raise RuntimeError("Hiçbir kamera görünümünden geçerli UV dokusu örneklenemedi!")
