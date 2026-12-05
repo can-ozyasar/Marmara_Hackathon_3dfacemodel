@@ -32,6 +32,11 @@
 - Her geçilen kapıda `git tag` atılır (`b-g1`, `b-g2`, `b-v1`, `b-t1`, `v1.0-freeze`) ve `docs/decisions.md` güncellenir.
 
 ## Mevcut Durum
-- **Tarih/Saat:** 5 Aralık 2026, ~17:35
-- **Faz:** Faz 1 temel altyapı tamamlandı ve yerel testlerden geçti (`6/6 pytest` yeşil, `setup_cloud.sh` sözdizimi OK): `core_b/contract.py`, `core_b/camera_utils.py`, `core_b/recover_cameras.py`, `core_b/validate_contract.py`, `product/frames.py`, `core_b/setup_cloud.sh`, `core_b/smoke_test.py`.
-- **Sıradaki Adım:** Faz 2 & 3 — `core_b/p3dmm_to_contract.py`, `core_b/run_bp.py`, `core_b/complete_head.py`, `core_b/patches/` (B-V yamaları), `core_b/worker.py` ve Colab'da `setup_cloud.sh` kurulum + smoke test çalıştırması.
+- **Tarih/Saat:** 5 Aralık 2026, ~20:35
+- **Faz:** Faz 1–4 kodlaması tamamlandı (tam bağımsız uçtan uca Plan B):
+  - `assets/flame/`: 6 FLAME zip doğrulandı (`flame2023_open.npz`, `flame_uv.npz` 161 KB, `FLAME_masks.pkl`, `mediapipe_landmark_embedding.npz`, `FLAME2023_no_jaw` topoloji farkı `0.0000 mm`).
+  - `core_b/`: `contract.py`, `camera_utils.py`, `recover_cameras.py`, `validate_contract.py`, `complete_head.py`, `p3dmm_to_contract.py`, `run_bp.py`, `run_bv.py`, `worker.py`, `setup_cloud.sh`, `start_colab_server.sh`, `smoke_test.py`.
+  - `product/`: `inputs.py`, `quality.py`, `frames.py`, `flame_io.py`, `raster.py`, `texture_bake.py`, `scale.py`, `export_glb.py`, `server.py`.
+  - `assets/tools.json`, `tools/build_regions.py`, `tools/vertex_picker.html`, `assets/template/{anchors,regions,mirror,split_map}.json`, `scripts/run_test_person.sh`.
+  - `web/`: Tam yerel paketli Three.js + jsPDF klinik arayüzü (F1–F19).
+- **Sıradaki Adım:** Faz 5 — Geliştirme fotoğraflarının çekimi + Colab A100/L4 üzerinde `setup_cloud.sh` ile B-P / B-V çalıştırma, hız optimizasyonu (`< 1 dk`) ve tam prova.

@@ -45,3 +45,12 @@ Bu dosya yarışma boyunca alınan tüm mimari, donanım, model ve kapı kararla
 - **Uyumluluk Güvencesi:** Tüm dosya yolları, `mesh.npz`/`cameras.json`/`meta.json` sözleşmesi, FastAPI `/api/...` uç noktaları ve `tools.json` şeması `ortak_sozlesme.md` ile %100 birebir uyumlu tutulacaktır.
 - **Donanım Doğrulaması:** Yerel laptopta `Node v22.22.1` ve `npm 9.2.0` mevcuttur; `web/dist` yerel derlenip `vitest` mm/derece doğrulama testleri yerelde koşulacak, ardından Colab sunucusuna taşınacaktır.
 - **Aday Seçimi Kuralı:** Önce güvenli tam-kafa adayı **B-P (Pixel3DMM)**, ardından aynı ortamda **B-V (VGGTFace + tam kafa tamamlama)** kurulup geliştirme setinde kıyaslanacak; teslimde **yalnız kazanan tek model** kullanılacak, diğeri sıcak yedek kalacaktır.
+
+---
+
+## 2026-12-05 20:30 — FLAME Doğrulama ve 12 Araç / Ürün Katmanı Kapısı
+
+- **FLAME Topoloji Doğrulaması:** `flame2023_Open.pkl` ile `FLAME2023/flame2023_no_jaw.pkl` ve `FLAME2020/generic_model.pkl` üzerinde `faces` birebir eşit (`True`), `v_template` farkı **`0.0000 mm`** olarak doğrulandı. Chumpy kurulmadan özel `Unpickler` ile `assets/flame/flame2023_open.npz` üretildi.
+- **Hafif UV Çıkarımı:** 1.26 GB'lık `TextureSpace.zip/FLAME_texture.npz` içinden yasaklı sentetik albedo matrisleri dışarıda bırakılarak yalnızca 161 KB'lık `(vt: 5118×2, ft: 9976×3)` UV koordinatları `assets/flame/flame_uv.npz` dosyasına çıkarıldı (⚠️ NC lisansı `LICENSES.md`'de işaretli).
+- **Anatomik Noktalar ve 12 Araç Ağırlıkları:** `tools/build_regions.py` ile 5023-vertex gerçek FLAME 2023 Open şablonunda 24 anatomik nokta, 58 vertex'li `nostril` koruma bölgesi, x-ayna haritası (`mirror.json`), 5118→5023 UV-dikiş haritası (`split_map.json`) ve 3-iterasyon Laplacian yumuşatmalı jeodezik+smoothstep 12 araç ağırlıkları (`regions.json`) üretildi.
+- **Test Doğrulaması:** Python uçtan uca testleri (`9/9 pytest`) ve gerçek FLAME 2023 Open üzerinde `vitest` 12 araç mm/derece ±%1, simetri, üçgen bütünlüğü ve `< 5 ms` hız testleri koşuldu.

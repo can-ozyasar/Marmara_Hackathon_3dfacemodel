@@ -38,6 +38,8 @@ assets/flame/
 # Ortam, önbellek ve derleme artıkları
 .venv/
 venv/
+node_modules/
+web/dist/
 .cache/
 __pycache__/
 *.py[cod]

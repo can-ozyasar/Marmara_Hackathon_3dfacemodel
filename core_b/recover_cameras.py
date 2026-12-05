@@ -111,8 +111,10 @@ def solve_pnp_camera(
 def load_mediapipe_embedding(embedding_path: Path | str) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     """`mediapipe_landmark_embedding.npz` dosyasından `(lmk_faces_idx, lmk_bary_coords, mp_indices)` okur."""
     data = np.load(Path(embedding_path), allow_pickle=True)
-    lmk_faces_idx = np.asarray(data["lmk_faces_idx"], dtype=np.int64).reshape(-1)
-    lmk_bary_coords = np.asarray(data["lmk_bary_coords"], dtype=np.float64).reshape(-1, 3)
+    f_key = "lmk_face_idx" if "lmk_face_idx" in data else "lmk_faces_idx"
+    b_key = "lmk_b_coords" if "lmk_b_coords" in data else "lmk_bary_coords"
+    lmk_faces_idx = np.asarray(data[f_key], dtype=np.int64).reshape(-1)
+    lmk_bary_coords = np.asarray(data[b_key], dtype=np.float64).reshape(-1, 3)
     if "landmark_indices" in data:
         mp_indices = np.asarray(data["landmark_indices"], dtype=np.int64).reshape(-1)
     elif "mp_indices" in data:

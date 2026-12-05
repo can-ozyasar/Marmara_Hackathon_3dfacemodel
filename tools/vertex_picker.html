@@ -1,0 +1,104 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+  <meta charset="UTF-8" />
+  <title>FLAME Anatomik Nokta Seçici (Vertex Picker)</title>
+  <style>
+    body { margin: 0; font-family: system-ui, sans-serif; background: #0f172a; color: #e2e8f0; display: flex; height: 100vh; }
+    #viewport { flex: 1; position: relative; }
+    #panel { width: 320px; padding: 16px; background: #1e293b; border-left: 1px solid #334155; overflow-y: auto; }
+    h2 { margin: 0 0 12px; font-size: 16px; }
+    label, select, button { width: 100%; margin-bottom: 8px; }
+    select, button { padding: 8px; border-radius: 6px; border: 1px solid #475569; background: #0f172a; color: #f8fafc; }
+    button { background: #0ea5e9; border: none; font-weight: 600; cursor: pointer; }
+    pre { font-size: 11px; background: #020617; padding: 8px; border-radius: 6px; max-height: 280px; overflow: auto; }
+  </style>
+</head>
+<body>
+  <div id="viewport"></div>
+  <div id="panel">
+    <h2>FLAME Vertex Seçici</h2>
+    <p style="font-size:12px;color:#94a3b8;">GLB şablon dosyasını yükleyip yüzeye tıklayın; seçilen vertex numarası ve koordinatı aşağıda görünür.</p>
+    <input type="file" id="glbInput" accept=".glb" />
+    <div id="picked" style="font-size:13px;margin:10px 0;">Seçili vertex: —</div>
+    <label for="anchorName">Anatomik nokta adı:</label>
+    <select id="anchorName">
+      <option>nasion</option><option>rhinion</option><option>supratip</option><option>pronasale</option>
+      <option>tip_L</option><option>tip_R</option><option>dorsum_L</option><option>dorsum_R</option>
+      <option>columella_mid</option><option>subnasale</option><option>alare_L</option><option>alare_R</option>
+      <option>alar_base_L</option><option>alar_base_R</option><option>alar_crease_L</option><option>alar_crease_R</option>
+      <option>nostril_center_L</option><option>nostril_center_R</option><option>endocanthion_L</option><option>endocanthion_R</option>
+      <option>labrale_superius</option><option>cheilion_L</option><option>cheilion_R</option><option>menton</option>
+    </select>
+    <button id="saveBtn">Noktayı Kaydet</button>
+    <button id="exportBtn" style="background:#10b981;">anchors.json İndir</button>
+    <pre id="out">{}</pre>
+  </div>
+  <script type="module">
+    import * as THREE from '../web/node_modules/three/build/three.module.js';
+    import { OrbitControls } from '../web/node_modules/three/examples/jsm/controls/OrbitControls.js';
+    import { GLTFLoader } from '../web/node_modules/three/examples/jsm/loaders/GLTFLoader.js';
+
+    const vp = document.getElementById('viewport');
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color(0x0f172a);
+    const camera = new THREE.PerspectiveCamera(35, vp.clientWidth / vp.clientHeight, 0.01, 10);
+    camera.position.set(0, 0, 0.55);
+    const renderer = new THREE.WebGLRenderer({ antialias: true });
+    renderer.setSize(vp.clientWidth, vp.clientHeight);
+    vp.appendChild(renderer.domElement);
+    const controls = new OrbitControls(camera, renderer.domElement);
+    scene.add(new THREE.HemisphereLight(0xffffff, 0x334155, 1.4));
+    const dl = new THREE.DirectionalLight(0xffffff, 1.0); dl.position.set(1, 1, 2); scene.add(dl);
+
+    let mesh = null, flameMap = null, lastIdx = null;
+    const points = {};
+    const raycaster = new THREE.Raycaster(), mouse = new THREE.Vector2();
+    const marker = new THREE.Mesh(new THREE.SphereGeometry(0.002, 12, 12), new THREE.MeshBasicMaterial({ color: 0x22c55e }));
+    marker.visible = false; scene.add(marker);
+
+    document.getElementById('glbInput').addEventListener('change', (e) => {
+      const f = e.target.files[0]; if (!f) return;
+      new GLTFLoader().load(URL.createObjectURL(f), (gltf) => {
+        if (mesh) scene.remove(mesh);
+        gltf.scene.traverse((o) => { if (o.isMesh && !mesh) mesh = o; });
+        flameMap = mesh.userData?.flameVertexMap || null;
+        scene.add(mesh);
+      });
+    });
+
+    renderer.domElement.addEventListener('click', (e) => {
+      if (!mesh) return;
+      const r = renderer.domElement.getBoundingClientRect();
+      mouse.x = ((e.clientX - r.left) / r.width) * 2 - 1;
+      mouse.y = -((e.clientY - r.top) / r.height) * 2 + 1;
+      raycaster.setFromCamera(mouse, camera);
+      const hits = raycaster.intersectObject(mesh);
+      if (!hits.length) return;
+      const hit = hits[0], pos = mesh.geometry.attributes.position;
+      const cand = [hit.face.a, hit.face.b, hit.face.c];
+      let best = cand[0], bestD = Infinity;
+      for (const idx of cand) {
+        const p = new THREE.Vector3(pos.getX(idx), pos.getY(idx), pos.getZ(idx));
+        const d = p.distanceTo(hit.point);
+        if (d < bestD) { bestD = d; best = idx; }
+      }
+      lastIdx = flameMap ? flameMap[best] : best;
+      marker.position.set(pos.getX(best), pos.getY(best), pos.getZ(best));
+      marker.visible = true;
+      document.getElementById('picked').textContent = `Seçili FLAME vertex: #${lastIdx} (${(pos.getX(best)*1000).toFixed(1)}, ${(pos.getY(best)*1000).toFixed(1)}, ${(pos.getZ(best)*1000).toFixed(1)} mm)`;
+    });
+
+    document.getElementById('saveBtn').onclick = () => {
+      if (lastIdx === null) return;
+      points[document.getElementById('anchorName').value] = lastIdx;
+      document.getElementById('out').textContent = JSON.stringify({ version: 1, points }, null, 2);
+    };
+    document.getElementById('exportBtn').onclick = () => {
+      const blob = new Blob([JSON.stringify({ version: 1, points }, null, 2)], { type: 'application/json' });
+      const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = 'anchors.json'; a.click();
+    };
+    (function loop() { requestAnimationFrame(loop); controls.update(); renderer.render(scene, camera); })();
+  </script>
+</body>
+</html>
