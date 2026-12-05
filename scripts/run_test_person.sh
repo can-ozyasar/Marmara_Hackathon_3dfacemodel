@@ -23,11 +23,11 @@ pick_file() {
   return 1
 }
 
-FRONT="$(pick_file on front 00_on)"
-R45="$(pick_file sag45 right45 r45 01_sag45)"
-L45="$(pick_file sol45 left45 l45 02_sol45)"
-R90="$(pick_file sag90 right90 r90 03_sag90 || true)"
-L90="$(pick_file sol90 left90 l90 04_sol90 || true)"
+FRONT="$(pick_file on front 00_on 90)"
+R45="$(pick_file sag45 right45 r45 01_sag45 135)"
+L45="$(pick_file sol45 left45 l45 02_sol45 45)"
+R90="$(pick_file sag90 right90 r90 03_sag90 180 || true)"
+L90="$(pick_file sol90 left90 l90 04_sol90 0 || true)"
 VID=""
 for vext in mp4 mov MP4 MOV; do
   if [[ -f "${IN_DIR}/video.${vext}" ]]; then
