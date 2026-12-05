@@ -189,15 +189,24 @@ link_weights_if_present() {
     fi
   done
 
-  # FLAME dosyaları
+  # FLAME dosyaları (hem assets/flame hem Pixel3DMM/MICA yollarına bağla)
   if [[ -d "${WEIGHTS_DIR}/flame" ]]; then
     for f in "${WEIGHTS_DIR}/flame"/*; do
       [[ -e "$f" ]] || continue
       local base
       base="$(basename "$f")"
-      ln -sf "$f" "${REPO_ROOT}/assets/flame/${base}"
+      ln -sfn "$f" "${REPO_ROOT}/assets/flame/${base}"
       if [[ "$base" == "FLAME_masks.pkl" ]]; then
-        ln -sf "$f" "${mica_data}/FLAME2020/FLAME_masks/FLAME_masks.pkl"
+        ln -sfn "$f" "${mica_data}/FLAME2020/FLAME_masks/FLAME_masks.pkl"
+      elif [[ "$base" == "FLAME2020" && -d "$f" ]]; then
+        for sub in "$f"/*; do
+          [[ -e "$sub" ]] && ln -sfn "$sub" "${mica_data}/FLAME2020/$(basename "$sub")"
+        done
+      elif [[ "$base" == "FLAME2023" && -d "$f" ]]; then
+        mkdir -p "${mica_data}/FLAME2023"
+        for sub in "$f"/*; do
+          [[ -e "$sub" ]] && ln -sfn "$sub" "${mica_data}/FLAME2023/$(basename "$sub")"
+        done
       fi
     done
     echo "[Link] FLAME dosyaları ${WEIGHTS_DIR}/flame kaynağından bağlandı."
