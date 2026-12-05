@@ -33,6 +33,15 @@ Bu dosya yarışma boyunca alınan tüm mimari, donanım, model ve kapı kararla
 
 ### 6. Açık Hazırlık Maddeleri
 - [ ] Colab Pro kalan işlem birimi kontrol edilip buraya yazılacak.
-- [ ] FLAME dosyaları (`FLAME 2023 Open`, `FLAME 2023`, `FLAME 2020`, `FLAME_masks.pkl`) `flame.is.tue.mpg.de` üzerinden indirilip Drive `hack/weights/flame/` altına konacak (A1 ile ortaklaştırılacak).
+- [ ] FLAME dosyaları (`FLAME 2023 Open`, `FLAME 2023`, `FLAME 2020`, `FLAME_masks.pkl`, `FLAME Mediapipe Landmark Embedding`, opsiyonel `FLAME texture space`) `flame.is.tue.mpg.de` üzerinden indirilip Drive `hack/weights/flame/` altına konacak.
 - [ ] `facebook/VGGT-1B-Commercial` Hugging Face erişim formu doldurulacak (onay gelene kadar orijinal `VGGT-1B` NC işaretli kullanılacak).
 - [ ] Geliştirme seti + takım çekimi (`data/<kisi_id>/` + `olcum.json`) çekilip Drive özel klasörüne yüklenecek.
+
+---
+
+## 2026-12-05 18:10 — Kritik Kapsam Güncellemesi: Plan B Tam Bağımsız Uçtan Uca Ürün
+
+- **Karar:** Plan B ekibi Plan A'dan hiçbir dosya veya arayüz beklemeyecektir. `core-b` dalında hem **3D çekirdek motoru (`core_b/`: B-P + B-V)** hem de **tam ürün katmanı (`product/` + `assets/tools.json` + `tools/` + `web/` Three.js arayüzü)** uçtan uca geliştirilecektir.
+- **Uyumluluk Güvencesi:** Tüm dosya yolları, `mesh.npz`/`cameras.json`/`meta.json` sözleşmesi, FastAPI `/api/...` uç noktaları ve `tools.json` şeması `ortak_sozlesme.md` ile %100 birebir uyumlu tutulacaktır.
+- **Donanım Doğrulaması:** Yerel laptopta `Node v22.22.1` ve `npm 9.2.0` mevcuttur; `web/dist` yerel derlenip `vitest` mm/derece doğrulama testleri yerelde koşulacak, ardından Colab sunucusuna taşınacaktır.
+- **Aday Seçimi Kuralı:** Önce güvenli tam-kafa adayı **B-P (Pixel3DMM)**, ardından aynı ortamda **B-V (VGGTFace + tam kafa tamamlama)** kurulup geliştirme setinde kıyaslanacak; teslimde **yalnız kazanan tek model** kullanılacak, diğeri sıcak yedek kalacaktır.

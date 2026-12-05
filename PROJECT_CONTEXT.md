@@ -2,8 +2,8 @@
 
 - **Takım Kodu:** `43AM9Q` · **Dal:** `core-b` · **Kod Dondurma:** 6 Aralık 2026, `12:30` · **Teslim:** `13:00` (`hackathon.prosicht.com`)
 - **Ana Görev:** 3 zorunlu telefon fotoğrafı (ön, sağ çapraz ~45°, sol çapraz ~45°) + opsiyonel ±90° profil + opsiyonel 5–10 sn video → kişiye özgü, **dokulu ve tam 3D** FLAME kafa (GLB) → burun düzenleme (mm/derece) → öncesi/sonrası karşılaştırma.
-- **Plan B'nin Sorumluluğu:** Yüksek doğruluklu 3D yüz/kafa çekirdeği (`core_b/`: **B-P** Pixel3DMM çoklu fotoğraf + **B-V** VGGTFace + tam kafa tamamlama) + ortak video kare seçici (`product/frames.py`) + kalıcı GPU işçisi (`core_b/worker.py`) + Colab/Kaggle bulut kurulumu ve `cloudflared` tüneli.
-- **Ürün Katmanı (Ortak Sözleşme):** Doku pişirme (`texture_bake.py`), burun araçları (`assets/tools.json`, `web/src/tools.js`), kalite kontrol (`quality.py`), girdi düzeltme (`inputs.py`), GLB dışa aktarma (`export_glb.py`) ve FastAPI sunucusu (`product/server.py`) Plan A ekibiyle ortak katmandır (`plan_b/ortak_sozlesme.md`).
+- **Plan B'nin Sorumluluğu (Tam Bağımsız Uçtan Uca):** Hem yüksek doğruluklu 3D yüz/kafa çekirdeği (`core_b/`: **B-P** Pixel3DMM + **B-V** VGGTFace + tam kafa tamamlama + kalıcı GPU işçisi + bulut/tünel) **hem de** tüm ürün katmanı (`product/`: girdi düzeltme, F2 kalite, video kare seçimi, FLAME I/O, UV doku pişirme, iris ölçeği, GLB, FastAPI sunucusu + `assets/tools.json` + `tools/` + `web/` Three.js arayüzü ve 12 burun aracı) `core-b` dalında uçtan uca geliştirilir.
+- **Sözleşme Uyumluluğu:** Tüm arayüz, API ve klasör şemaları `plan_b/ortak_sozlesme.md` ile %100 uyumludur; istenirse Plan A ile tek komutla entegre olabilir.
 
 ## Kırmızı Çizgiler (Kesin Yasaklar)
 1. Kişi 1 üretim süresi `> 10 dk` olursa benzerlik puanı **0** ve takım elenir. Hedef: B-V `< 1 dk` (+20), B-P `< 3 dk` (+10).
