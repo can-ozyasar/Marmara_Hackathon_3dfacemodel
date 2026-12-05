@@ -11,7 +11,7 @@ Tüm süreler saniye (`s`), bellek değerleri `GB` cinsindendir. Hız bonusu öl
 | B-P | Kaggle T4 | — | — | — | — | — | — | — | — | — | *Ölçülecek* |
 | B-V | Colab A100 | — | — | — | — | — | — | — | — | — | *Ölçülecek (B-V0)* |
 | B-V | Colab L4 | — | — | — | — | — | — | — | — | — | *Ölçülecek* |
-| B-V | Kaggle T4 | — | — | — | — | — | — | — | — | — | *Ölçülecek* |
+| B-V | Kaggle T4 | 12 (5 foto + 7 video) | ~65 s (soğuk, kalıcı işçi öncesi) | 51.7 s (soğuk) | 45.8 s (soğuk; BA 3.07s + LargeSteps 1.6s) | 3.7 s (mapping dahil) | 25.4 s (1024²) | — | **129.1 s (soğuk)** | <14.5 GB | `ok=true`, `0.2968 px` BA, `0.004 mm` iç hata, `%55.7` kapsama |
 
 ## 2. Tünel ve Ağ Ölçümleri (Test Günü Provası)
 

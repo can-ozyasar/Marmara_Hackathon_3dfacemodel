@@ -140,15 +140,36 @@ def _stage_head_centered_crops(
     stage_dir: Path,
     *,
     crop_size: int = 518,
+    scale_factor: float = 1.65,
     face_landmarker_model: Optional[Path | str] = None,
 ) -> Dict[str, SquareCropBox]:
-    """Her görüş için baş merkezli kare kırpım üretir ve `(x0, y0, side)` kutularını kaydeder."""
+    """Her görüş için sıkı baş merkezli kare kırpım üretir ve `(x0, y0, side)` kutularını kaydeder.
+
+    Pixel3DMM UV ağı (`uv.ckpt`) başın kadrajın ~%60-75'ini kapladığı sıkı kırpımlarda
+    eğitilmiştir. Yarı-boy portre doğrudan merkezden kırpılırsa yüz ~90 px kalır ve UV tahmini
+    bozulur. Bu yüzden öncelikle `facer` RetinaFace (GPU), yoksa MediaPipe ile yüz kutusu
+    bulunur ve `scale_factor=1.65` ile sıkı kafa kırpımı uygulanır.
+    """
     stage_dir.mkdir(parents=True, exist_ok=True)
     boxes: Dict[str, SquareCropBox] = {}
 
+    # 1. Öncelik: facer RetinaFace (GPU, hızlı ve profillerde bile kararlı)
+    facer_det = None
+    torch_mod = None
+    try:
+        import facer
+        import torch
+
+        torch_mod = torch
+        dev = "cuda" if torch.cuda.is_available() else "cpu"
+        facer_det = facer.face_detector("retinaface/mobilenet", device=dev)
+    except Exception:
+        facer_det = None
+
+    # 2. Yedek: MediaPipe Face Landmarker
     landmarker = None
     mp_mod = None
-    if face_landmarker_model is not None and Path(face_landmarker_model).is_file():
+    if facer_det is None and face_landmarker_model is not None and Path(face_landmarker_model).is_file():
         try:
             import mediapipe as mp
             from mediapipe.tasks import python as mp_python
@@ -163,14 +184,48 @@ def _stage_head_centered_crops(
         except Exception:
             landmarker = None
 
+    raw_rgbs: List[np.ndarray] = []
+    detected_bboxes: List[Optional[Tuple[float, float, float, float]]] = []
+
     try:
         for view in views:
             with Image.open(view.path) as im:
                 rgb = np.asarray(im.convert("RGB"))
+            raw_rgbs.append(rgb)
             h, w = rgb.shape[:2]
+            bbox: Optional[Tuple[float, float, float, float]] = None
 
-            bbox = None
-            if landmarker is not None and mp_mod is not None:
+            if facer_det is not None and torch_mod is not None:
+                try:
+                    # Hızlı tespit için uzun kenarı 1024'e ölçekle
+                    s_det = min(1.0, 1024.0 / float(max(h, w)))
+                    if s_det < 1.0:
+                        dw, dh = max(1, int(round(w * s_det))), max(1, int(round(h * s_det)))
+                        rgb_det = np.asarray(
+                            Image.fromarray(rgb).resize((dw, dh), resample=Image.Resampling.BILINEAR)
+                        )
+                    else:
+                        rgb_det = rgb
+                    dev = "cuda" if torch_mod.cuda.is_available() else "cpu"
+                    t_img = (
+                        torch_mod.from_numpy(rgb_det.copy())
+                        .permute(2, 0, 1)
+                        .unsqueeze(0)
+                        .to(dev)
+                    )
+                    with torch_mod.inference_mode():
+                        faces = facer_det(t_img)
+                    rects = faces.get("rects")
+                    scores = faces.get("scores")
+                    if rects is not None and len(rects) > 0:
+                        best_i = int(torch_mod.argmax(scores).item()) if scores is not None else 0
+                        x1, y1, x2, y2 = [float(v) / s_det for v in rects[best_i].tolist()]
+                        if (x2 - x1) > 20 and (y2 - y1) > 20:
+                            bbox = (x1, y1, x2, y2)
+                except Exception:
+                    bbox = None
+
+            if bbox is None and landmarker is not None and mp_mod is not None:
                 mp_im = mp_mod.Image(image_format=mp_mod.ImageFormat.SRGB, data=rgb)
                 res = landmarker.detect(mp_im)
                 if res.face_landmarks:
@@ -179,18 +234,40 @@ def _stage_head_centered_crops(
                     ys = [lm.y * h for lm in lms]
                     bbox = (min(xs), min(ys), max(xs), max(ys))
 
-            if bbox is not None:
-                box = compute_head_crop_box(bbox, w, h, scale_factor=2.1)
-            else:
-                side = float(min(w, h))
-                box = SquareCropBox(x0=0.5 * (w - side), y0=0.5 * (h - side), side=side)
-
-            cropped = crop_and_resize_image(rgb, box, target_size=crop_size)
-            Image.fromarray(cropped).save(stage_dir / view.image)
-            boxes[view.image] = box
+            detected_bboxes.append(bbox)
     finally:
         if landmarker is not None:
             landmarker.close()
+        if facer_det is not None and torch_mod is not None:
+            del facer_det
+            if torch_mod.cuda.is_available():
+                torch_mod.cuda.empty_cache()
+
+    # Tespit edilemeyen profil fotoğrafı varsa aynı oturumun medyan yüz konumunu/boyutunu kullan
+    norm_boxes = []
+    for rgb, bb in zip(raw_rgbs, detected_bboxes):
+        if bb is not None:
+            h, w = rgb.shape[:2]
+            norm_boxes.append((bb[0] / w, bb[1] / h, bb[2] / w, bb[3] / h))
+    fallback_norm = tuple(np.median(norm_boxes, axis=0).tolist()) if norm_boxes else None
+
+    for view, rgb, bb in zip(views, raw_rgbs, detected_bboxes):
+        h, w = rgb.shape[:2]
+        if bb is None and fallback_norm is not None:
+            bb = (fallback_norm[0] * w, fallback_norm[1] * h, fallback_norm[2] * w, fallback_norm[3] * h)
+        if bb is not None:
+            box = compute_head_crop_box(bb, w, h, scale_factor=scale_factor)
+        else:
+            side = float(min(w, h))
+            box = SquareCropBox(x0=0.5 * (w - side), y0=0.5 * (h - side), side=side)
+
+        cropped = crop_and_resize_image(rgb, box, target_size=crop_size)
+        Image.fromarray(cropped).save(stage_dir / view.image)
+        boxes[view.image] = box
+        print(
+            f"[Crop] {view.image}: orig={w}x{h} -> box=({box.x0:.0f},{box.y0:.0f},side={box.side:.0f}) "
+            f"detected={bb is not None}"
+        )
 
     return boxes
 
@@ -328,6 +405,12 @@ def run_bv_pipeline(
             )
             mapping.save(cache_p)
 
+        # Ham VGGTFace mesh'ini de teşhis için core_dir yanına kopyala
+        raw_ply_src = pre_dir / "result.ply"
+        if raw_ply_src.is_file():
+            Path(core_dir).mkdir(parents=True, exist_ok=True)
+            (Path(core_dir) / "raw_vggtface.ply").write_bytes(raw_ply_src.read_bytes())
+
         nostril_idx = _load_nostril_indices(
             anchors_path or (repo_root / "assets" / "template" / "anchors.json")
         )
@@ -336,8 +419,10 @@ def run_bv_pipeline(
             src_verts,
             src_faces,
             mapping,
-            blend_band_m=0.014,
-            nostril_vertex_indices=nostril_idx,
+            blend_band_m=0.018,
+            n_betas=50,
+            reg_lambda=5e-3,
+            nostril_vertex_indices=None,  # İlk yüksek çözünürlüklü kırpımda burun deliklerini olduğu gibi gözlemle
         )
         print(
             f"[B-V CompleteHead] interior_mean_err={completed.interior_mean_err_mm:.3f}mm, "
@@ -345,29 +430,36 @@ def run_bv_pipeline(
         )
         timings["complete_head"] = time.perf_counter() - t0
 
-        # Kameralar: TopBA sonrası düşen görüşlerde kayma olmaması için kesin isim/indeks eşlemesi!
+        # Kameralar: TopBA sonrası düşen görüşlerde kayma OLMAMASI için
+        # her BA kamerasını en yakın dönme matrisli (trace(R_ba @ R_vggt^T)) VGGT görüşüne eşle!
         t0 = time.perf_counter()
         cameras: List[Dict[str, Any]] = []
         if exts is not None and ints is not None:
-            ba_by_stem: Dict[str, Tuple[np.ndarray, np.ndarray]] = {}
-            ba_by_idx: Dict[int, Tuple[np.ndarray, np.ndarray]] = {}
-            for k in range(len(exts)):
-                if k < len(ba_names):
-                    nm = Path(ba_names[k]).stem
-                    ba_by_stem[nm] = (exts[k], ints[k])
-                    # pycolmap `image_0`, `0`, `00_on.png` gibi adlar kullanabilir
-                    m_num = re.search(r"(\d+)$", nm)
-                    if m_num and nm.startswith("image"):
-                        ba_by_idx[int(m_num.group(1))] = (exts[k], ints[k])
-                if ba_ids is not None and k < len(ba_ids):
-                    # 1-tabanlı pycolmap image_id eşlemesi
-                    ba_by_idx.setdefault(int(ba_ids[k]) - 1, (exts[k], ints[k]))
+            ba_matched: Dict[int, Tuple[np.ndarray, np.ndarray]] = {}
+            if vggt_exts is not None and len(vggt_exts) >= len(exts):
+                used_orig = set()
+                for k in range(len(exts)):
+                    R_ba = exts[k][:3, :3]
+                    best_i, best_score = -1, -1e9
+                    for i in range(min(len(views), len(vggt_exts))):
+                        if i in used_orig:
+                            continue
+                        R_v = vggt_exts[i][:3, :3]
+                        # SO(3) yakınlığı: trace(R_ba @ R_v^T) ∈ [-1, 3], 3 = özdeş
+                        rot_sim = float(np.trace(R_ba @ R_v.T))
+                        t_dist = float(np.linalg.norm(exts[k][:3, 3] - vggt_exts[i][:3, 3]))
+                        score = rot_sim - 0.1 * t_dist
+                        if score > best_score:
+                            best_score = score
+                            best_i = i
+                    if best_i >= 0 and best_score > 2.5:
+                        ba_matched[best_i] = (exts[k], ints[k])
+                        used_orig.add(best_i)
+                print(f"[B-V Cameras] BA matched {len(ba_matched)}/{len(views)} views: {sorted(ba_matched.keys())}")
 
             for i, view in enumerate(views):
-                stem = Path(view.image).stem
-                pair = ba_by_stem.get(stem) or ba_by_idx.get(i)
+                pair = ba_matched.get(i)
                 if pair is None and vggt_exts is not None and vggt_ints is not None and i < len(vggt_exts):
-                    # BA'da elenen görüş (ör. aşırı profil) için VGGT ham kamerasını kullan
                     pair = (vggt_exts[i], vggt_ints[i])
                 if pair is None:
                     continue
