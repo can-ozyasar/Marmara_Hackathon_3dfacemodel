@@ -246,7 +246,22 @@ install_bv_stack() {
   fi
 
   micromamba run -p "$ENV_PREFIX" pip install --no-cache-dir \
-    pycolmap largesteps open3d scikit-learn pandas trimesh matplotlib tqdm huggingface_hub
+    pycolmap largesteps open3d scikit-learn pandas trimesh matplotlib tqdm huggingface_hub \
+    "numpy<2"
+
+  # Python 3.9 uyumu: facer içinde PEP 604 (`Tensor | None`) kullanan dosyalara future annotations ekle
+  micromamba run -p "$ENV_PREFIX" python - <<'PY'
+import pathlib, site
+for sp in site.getsitepackages():
+    fdir = pathlib.Path(sp) / "facer"
+    if not fdir.is_dir():
+        continue
+    for pyf in fdir.rglob("*.py"):
+        txt = pyf.read_text(encoding="utf-8", errors="ignore")
+        if "from __future__ import annotations" not in txt:
+            pyf.write_text("from __future__ import annotations\n" + txt, encoding="utf-8")
+    print("[Patch] facer Python 3.9 annotations eklendi:", fdir)
+PY
 
   # VGGT-1B ağırlığı (~5 GB): önce Drive yedeği, yoksa Hugging Face'ten doğrudan buluta indir
   mkdir -p "${vf_dir}/pretrained_weights"
