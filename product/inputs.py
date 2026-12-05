@@ -11,9 +11,12 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from PIL import Image, ImageOps
+
+# 200 MP Samsung Ultra gibi yüksek çözünürlüklü telefon fotoğraflarında DecompressionBombError'ı önle
+Image.MAX_IMAGE_PIXELS = None
 
 try:
     import pillow_heif  # type: ignore
@@ -59,14 +62,16 @@ def prepare_inputs_dir(
     slot_files: Dict[str, Path | str],
     inputs_dir: Path | str,
     *,
+    extra_files: Optional[Sequence[Path | str]] = None,
     video_path: Optional[Path | str] = None,
     face_landmarker_model: Optional[Path | str] = None,
     max_side_px: int = 2048,
     max_total_views: int = 16,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
-    """Yüklenen fotoğraf (ve opsiyonel video) dosyalarını `out/<kisi_id>/inputs/` formatına çevirir.
+    """Yüklenen fotoğraf (ve opsiyonel ek açılar / video) dosyalarını `out/<kisi_id>/inputs/` formatına çevirir.
 
     `slot_files`: `{"front": path, "right45": path, "left45": path, ...}`
+    `extra_files`: Ek fotoğraf yolları (ör. 10 açılı çekimler veya zaman damgalı dosyalar).
     Dönüş: `(entries, warnings)` ve `inputs.json` diske yazılır.
     """
     out_dir = Path(inputs_dir)
@@ -75,14 +80,9 @@ def prepare_inputs_dir(
     entries: List[Dict[str, Any]] = []
     warnings: List[Dict[str, Any]] = []
 
-    for kind, target_name in SLOT_ORDER:
-        src = slot_files.get(kind)
-        if not src:
-            continue
-        src_path = Path(src)
+    def _convert_one(src_path: Path, target_name: str, kind: str) -> None:
         if not src_path.is_file():
             raise FileNotFoundError(f"Fotoğraf bulunamadı ({kind}): {src_path}")
-
         with Image.open(src_path) as raw_im:
             f35 = extract_exif_f35_mm(raw_im)
             im = ImageOps.exif_transpose(raw_im).convert("RGB")
@@ -105,6 +105,18 @@ def prepare_inputs_dir(
                 "exif_f35_mm": f35,
             }
         )
+
+    for kind, target_name in SLOT_ORDER:
+        src = slot_files.get(kind)
+        if not src:
+            continue
+        _convert_one(Path(src), target_name, kind)
+
+    if extra_files:
+        for idx, extra_src in enumerate(extra_files):
+            if len(entries) >= max_total_views:
+                break
+            _convert_one(Path(extra_src), f"05_extra{idx:02d}.png", "extra")
 
     if video_path is not None and Path(video_path).is_file():
         try:

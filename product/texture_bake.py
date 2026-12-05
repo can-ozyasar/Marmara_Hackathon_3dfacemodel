@@ -246,6 +246,7 @@ _KIND_BOOST = {
     "front": 5.0,
     "right45": 3.0,
     "left45": 3.0,
+    "extra": 2.8,
     "right90": 2.2,
     "left90": 2.2,
     "video": 0.18,
@@ -383,22 +384,36 @@ def bake_multiview_texture(
     skin_chroma = float((skin_ref[0] - skin_ref[2]) / max(skin_lum, 1.0))
 
     for vw in views:
-        yy = y_tex[vw["idx"]]
+        ii = vw["idx"]
+        yy = y_tex[ii]
+        ny = tex_nrm[ii, 1]
         low = yy < neck_soft_y
-        if not np.any(low):
+        # Çene altı (aşağı bakan submental bölge) beyaz tişört parlamasını da temizle
+        under_chin = (yy < -0.075) & (ny < -0.35) & (~low)
+        if not np.any(low) and not np.any(under_chin):
             continue
-        c = vw["col"][low].astype(np.float64)
-        lum = c.mean(axis=1)
-        chroma = (c[:, 0] - c[:, 2]) / np.maximum(lum, 1.0)
-        dl = np.abs(lum - skin_lum) / max(skin_lum, 1.0)
-        dc = np.maximum(0.0, skin_chroma - chroma)  # giysi (beyaz/gri/lacivert) cilt kadar kırmızımsı değil
-        skin_like = np.exp(-((dl / 0.35) ** 2)) * np.exp(-((dc / 0.12) ** 2))
-        drop = yy[low] < neck_drop_y
-        factor = skin_like
-        factor[drop] = 0.0
-        w_low = vw["w"][low] * factor
-        vw["w"] = vw["w"].copy()
-        vw["w"][low] = w_low
+        w_new = vw["w"].copy()
+        if np.any(low):
+            c = vw["col"][low].astype(np.float64)
+            lum = c.mean(axis=1)
+            chroma = (c[:, 0] - c[:, 2]) / np.maximum(lum, 1.0)
+            dl = np.abs(lum - skin_lum) / max(skin_lum, 1.0)
+            dc = np.maximum(0.0, skin_chroma - chroma)
+            skin_like = np.exp(-((dl / 0.35) ** 2)) * np.exp(-((dc / 0.12) ** 2))
+            drop = yy[low] < neck_drop_y
+            factor = skin_like
+            factor[drop] = 0.0
+            w_new[low] *= factor
+        if np.any(under_chin):
+            c_uc = vw["col"][under_chin].astype(np.float64)
+            lum_uc = c_uc.mean(axis=1)
+            chr_uc = (c_uc[:, 0] - c_uc[:, 2]) / np.maximum(lum_uc, 1.0)
+            white_cloth = (lum_uc > skin_lum + 35.0) & (chr_uc < 0.06)
+            if np.any(white_cloth):
+                sub = w_new[under_chin]
+                sub[white_cloth] = 0.0
+                w_new[under_chin] = sub
+        vw["w"] = w_new
 
     # ------------------------------------------------------------------ 3. Yumuşak rampa ağırlıkları
     max_w = np.zeros(n_tex, dtype=np.float64)

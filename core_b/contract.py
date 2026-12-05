@@ -54,6 +54,8 @@ def infer_kind_from_filename(filename: str) -> str:
         return "right45"
     if "sol45" in stem or "left45" in stem or "l45" in stem:
         return "left45"
+    if "extra" in stem:
+        return "extra"
     return "video"
 
 
