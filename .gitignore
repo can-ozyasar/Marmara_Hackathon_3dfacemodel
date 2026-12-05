@@ -1,0 +1,55 @@
+# KVKK — Yüz fotoğrafları, videolar ve üretilen çıktılar ASLA repoya girmez
+data/
+out/
+*.jpg
+*.jpeg
+*.JPG
+*.JPEG
+*.png
+*.PNG
+!web/**/*.png
+!docs/**/*.png
+*.heic
+*.HEIC
+*.heif
+*.HEIF
+*.mp4
+*.MP4
+*.mov
+*.MOV
+*.avi
+*.webm
+
+# Üçüncü parti repolar (commit hash'leri README/LICENSES'te tutulur)
+third_party/
+
+# Model ağırlıkları ve FLAME şablon dosyaları (yeniden dağıtılamaz / çok büyük)
+assets/weights/
+assets/flame/
+*.ckpt
+*.pth
+*.pt
+*.safetensors
+*.onnx
+*.pkl
+*.tgz
+*.tar.gz
+
+# Ortam, önbellek ve derleme artıkları
+.venv/
+venv/
+.cache/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.env
