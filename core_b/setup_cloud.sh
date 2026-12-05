@@ -198,11 +198,21 @@ link_weights_if_present() {
   local mica_data="${p3_dir}/src/pixel3dmm/preprocessing/MICA/data"
   mkdir -p "${p3_dir}/pretrained_weights" "${mica_data}/FLAME2020/FLAME_masks" "${REPO_ROOT}/assets/flame"
 
-  # Pixel3DMM pretrained ağırlıkları (gdown kotasını aşmamak için Drive yedeğinden)
+  # Pixel3DMM pretrained ağırlıkları: önce Drive yedeği, yoksa Hugging Face (alexnasa/pixel3dmm — gdown kotası yok!)
   for ckpt in uv.ckpt normals.ckpt; do
-    if [[ -f "${WEIGHTS_DIR}/p3dmm/${ckpt}" && ! -e "${p3_dir}/pretrained_weights/${ckpt}" ]]; then
-      ln -sf "${WEIGHTS_DIR}/p3dmm/${ckpt}" "${p3_dir}/pretrained_weights/${ckpt}"
+    local dst="${p3_dir}/pretrained_weights/${ckpt}"
+    if [[ -f "${WEIGHTS_DIR}/p3dmm/${ckpt}" && ! -e "$dst" ]]; then
+      ln -sf "${WEIGHTS_DIR}/p3dmm/${ckpt}" "$dst"
       echo "[Link] ${ckpt} -> pretrained_weights/"
+    elif [[ ! -e "$dst" ]]; then
+      echo "[Download] alexnasa/pixel3dmm ${ckpt} indiriliyor..."
+      micromamba run -p "$ENV_PREFIX" python -c "
+from huggingface_hub import hf_hub_download
+import shutil
+p = hf_hub_download(repo_id='alexnasa/pixel3dmm', filename='${ckpt}')
+shutil.copy2(p, '${dst}')
+print('İndirildi:', '${dst}')
+" || true
     fi
   done
 
