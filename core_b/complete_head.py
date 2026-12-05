@@ -223,6 +223,111 @@ def build_barycentric_face_mapping(
     )
 
 
+def build_uv_barycentric_face_mapping(
+    flame_model: FlameModel,
+    face_vertex_indices: np.ndarray,
+    src_uvs: np.ndarray,
+    src_template_verts: np.ndarray,
+    src_template_faces: np.ndarray,
+    *,
+    max_uv_dist: float = 0.015,
+    top_k_triangles: int = 32,
+) -> BarycentricFaceMapping:
+    """2D FLAME UV uzayında dönme/ölçekten tamamen bağımsız kesin barisentrik eşleme üretir.
+
+    `src_uvs` (N_src, 2) için hem `(u, v)` hem `(u, 1 - v)` yönünü dener ve
+    3D Umeyama şablon hatası daha düşük olan (doğru yönelimli) eşlemeyi otomatik seçer.
+    """
+    if flame_model.vt is None or flame_model.ft is None:
+        raise ValueError("UV eşlemesi için FlameModel üzerinde vt/ft yüklü olmalı")
+
+    # Her FLAME vertex'i için ortalama UV (yüz içinde UV dikişi yok)
+    v_uv = np.zeros((flame_model.v_template.shape[0], 2), dtype=np.float64)
+    v_cnt = np.zeros(flame_model.v_template.shape[0], dtype=np.int32)
+    f_arr = flame_model.faces.astype(np.int64)
+    ft_arr = flame_model.ft.astype(np.int64)
+    vt_arr = flame_model.vt.astype(np.float64)
+    for c in range(3):
+        np.add.at(v_uv, f_arr[:, c], vt_arr[ft_arr[:, c]])
+        np.add.at(v_cnt, f_arr[:, c], 1)
+    v_uv /= np.maximum(v_cnt[:, None], 1)
+
+    f_idx = np.asarray(face_vertex_indices, dtype=np.int64).reshape(-1)
+    sf = np.asarray(src_template_faces, dtype=np.int64)
+    sv = np.asarray(src_template_verts, dtype=np.float64)
+    fv = flame_model.v_template.astype(np.float64)
+
+    uv_raw = np.asarray(src_uvs, dtype=np.float64)
+    candidates: List[Tuple[float, BarycentricFaceMapping]] = []
+
+    for flip_v in (False, True):
+        uv_try = uv_raw.copy()
+        if flip_v:
+            uv_try[:, 1] = 1.0 - uv_try[:, 1]
+
+        uv3_src = np.column_stack([uv_try, np.zeros(len(uv_try), dtype=np.float64)])
+        uv3_fl = np.column_stack([v_uv, np.zeros(len(v_uv), dtype=np.float64)])
+        centroids = uv3_src[sf].mean(axis=1)
+
+        m_fl: List[int] = []
+        m_fi: List[int] = []
+        m_bary: List[np.ndarray] = []
+        k = min(int(top_k_triangles), sf.shape[0])
+
+        for vi in f_idx:
+            p = uv3_fl[vi]
+            c_d2 = np.sum((centroids - p) ** 2, axis=1)
+            cand_f = np.argpartition(c_d2, k - 1)[:k]
+            best_d2 = float("inf")
+            best_fi = -1
+            best_b = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+            for fi in cand_f:
+                a, b, c = uv3_src[sf[fi, 0]], uv3_src[sf[fi, 1]], uv3_src[sf[fi, 2]]
+                cp, bary = _closest_point_on_triangle(p, a, b, c)
+                d2 = float(np.sum((cp - p) ** 2))
+                if d2 < best_d2:
+                    best_d2 = d2
+                    best_fi = int(fi)
+                    best_b = bary
+            if np.sqrt(best_d2) <= max_uv_dist:
+                m_fl.append(int(vi))
+                m_fi.append(best_fi)
+                m_bary.append(best_b)
+
+        if len(m_fl) < 100:
+            continue
+
+        fl_arr = np.asarray(m_fl, dtype=np.int32)
+        fi_arr = np.asarray(m_fi, dtype=np.int32)
+        b_arr = np.asarray(m_bary, dtype=np.float64)
+
+        # 3D Umeyama şablon hatasıyla doğru UV yönelimini doğrula
+        tri_sv = sv[sf[fi_arr]]
+        mapped_sv = np.einsum("mi,mij->mj", b_arr, tri_sv)
+        sig, Q, T = fit_similarity_umeyama(mapped_sv, fv[fl_arr])
+        aligned = apply_similarity(mapped_sv, sig, Q, T)
+        err_mm = np.linalg.norm(aligned - fv[fl_arr], axis=1) * 1000.0
+        mean_err = float(err_mm.mean())
+        candidates.append(
+            (
+                mean_err,
+                BarycentricFaceMapping(
+                    flame_vertex_indices=fl_arr,
+                    src_face_indices=fi_arr,
+                    bary_coords=b_arr,
+                    max_dist_mm=float(err_mm.max()),
+                    mean_dist_mm=mean_err,
+                ),
+            )
+        )
+
+    if not candidates:
+        raise RuntimeError("UV uzayında yeterli FLAME <-> VGGTFace eşleşmesi kurulamadı!")
+
+    candidates.sort(key=lambda x: x[0])
+    return candidates[0][1]
+
+
 def compute_face_blend_weights(
     flame_model: FlameModel,
     matched_flame_indices: np.ndarray,

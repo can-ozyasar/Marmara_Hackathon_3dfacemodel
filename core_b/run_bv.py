@@ -35,12 +35,13 @@ from core_b.camera_utils import (
 from core_b.complete_head import (
     BarycentricFaceMapping,
     build_barycentric_face_mapping,
+    build_uv_barycentric_face_mapping,
     complete_head_from_face_mesh,
 )
 from core_b.contract import InputView, load_inputs_manifest, save_core_outputs
 from product.flame_io import FlameModel
 
-PATCH_MARKER = "# [PLAN_B_PATCHED_V3]"
+PATCH_MARKER = "# [PLAN_B_PATCHED_V4]"
 
 
 def apply_vggtface_patches(vggtface_dir: Path | str) -> List[str]:
@@ -120,6 +121,7 @@ def apply_vggtface_patches(vggtface_dir: Path | str) -> List[str]:
                     + "                    v_largesteps=np.asarray(v_largesteps, dtype=np.float64),\n"
                     + "                    template_vertices=np.asarray(template_vertices, dtype=np.float64),\n"
                     + "                    template_faces=np.asarray(template_faces, dtype=np.int32),\n"
+                    + "                    template_uvs=np.asarray(uvs_array, dtype=np.float64),\n"
                     + "                )"
                 )
                 new_src = new_src.replace(target_line, hook, 1)
@@ -278,6 +280,7 @@ def run_bv_pipeline(
         ba_ids: Optional[np.ndarray] = None
         vggt_exts: Optional[np.ndarray] = None
         vggt_ints: Optional[np.ndarray] = None
+        tmpl_uvs: Optional[np.ndarray] = None
         if bv_out_npz.is_file():
             bv_data = np.load(bv_out_npz, allow_pickle=True)
             src_verts = np.asarray(bv_data["v_largesteps"], dtype=np.float64)
@@ -285,6 +288,8 @@ def run_bv_pipeline(
             src_faces = np.asarray(bv_data["template_faces"], dtype=np.int64)
             exts = np.asarray(bv_data["extrinsics"], dtype=np.float64)
             ints = np.asarray(bv_data["intrinsics"], dtype=np.float64)
+            if "template_uvs" in bv_data:
+                tmpl_uvs = np.asarray(bv_data["template_uvs"], dtype=np.float64)
             if "ba_image_names" in bv_data:
                 ba_names = [str(x) for x in bv_data["ba_image_names"].tolist()]
             if "ba_image_ids" in bv_data:
@@ -302,19 +307,24 @@ def run_bv_pipeline(
             src_faces = np.asarray(res_mesh.faces, dtype=np.int64)
             exts, ints = None, None
 
-        # Barisentrik şablon eşlemesi (template_vertices -> FLAME 2023 Open face maskesi, 1 kez önbelleklenir)
+        # Barisentrik şablon eşlemesi (UV uzayında dönme/ölçekten bağımsız kesin eşleme!)
         t0 = time.perf_counter()
         cache_p = Path(mapping_cache_path) if mapping_cache_path else (repo_root / "assets" / "template" / "bv_face_mapping.npz")
         if cache_p.is_file():
             mapping = BarycentricFaceMapping.load(cache_p)
         else:
             face_idx = flame.masks.get("face", np.arange(flame.v_template.shape[0], dtype=np.int32))
-            mapping = build_barycentric_face_mapping(
-                flame.v_template, face_idx, tmpl_verts, src_faces, max_match_dist_m=0.012
-            )
+            if tmpl_uvs is not None and flame.vt is not None and flame.ft is not None:
+                mapping = build_uv_barycentric_face_mapping(
+                    flame, face_idx, tmpl_uvs, tmpl_verts, src_faces
+                )
+            else:
+                mapping = build_barycentric_face_mapping(
+                    flame.v_template, face_idx, tmpl_verts, src_faces, max_match_dist_m=0.012
+                )
             print(
                 f"[B-V Mapping] matched={len(mapping.flame_vertex_indices)} FLAME face verts, "
-                f"mean={mapping.mean_dist_mm:.3f}mm, max={mapping.max_dist_mm:.3f}mm"
+                f"mean_3d_err={mapping.mean_dist_mm:.3f}mm, max={mapping.max_dist_mm:.3f}mm"
             )
             mapping.save(cache_p)
 
