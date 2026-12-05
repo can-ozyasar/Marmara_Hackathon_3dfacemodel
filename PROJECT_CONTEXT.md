@@ -32,6 +32,6 @@
 - Her geçilen kapıda `git tag` atılır (`b-g1`, `b-g2`, `b-v1`, `b-t1`, `v1.0-freeze`) ve `docs/decisions.md` güncellenir.
 
 ## Mevcut Durum
-- **Tarih/Saat:** 5 Aralık 2026, ~17:20
-- **Faz:** Faz 0 tamamlandı (`core-b` dalı açıldı; `.gitignore`, `PROJECT_CONTEXT.md`, `docs/decisions.md`, `docs/benchmark.md`, `LICENSES.md` oluşturuldu).
-- **Sıradaki Adım:** Faz 1 — `core_b/setup_cloud.sh`, `product/frames.py`, `core_b/camera_utils.py`, `core_b/recover_cameras.py`, `core_b/validate_contract.py` ve birim testleri.
+- **Tarih/Saat:** 5 Aralık 2026, ~17:35
+- **Faz:** Faz 1 temel altyapı tamamlandı ve yerel testlerden geçti (`6/6 pytest` yeşil, `setup_cloud.sh` sözdizimi OK): `core_b/contract.py`, `core_b/camera_utils.py`, `core_b/recover_cameras.py`, `core_b/validate_contract.py`, `product/frames.py`, `core_b/setup_cloud.sh`, `core_b/smoke_test.py`.
+- **Sıradaki Adım:** Faz 2 & 3 — `core_b/p3dmm_to_contract.py`, `core_b/run_bp.py`, `core_b/complete_head.py`, `core_b/patches/` (B-V yamaları), `core_b/worker.py` ve Colab'da `setup_cloud.sh` kurulum + smoke test çalıştırması.
