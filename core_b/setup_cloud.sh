@@ -177,8 +177,9 @@ install_bp_stack() {
 
   # Plan B worker ve ortak yardımcılar için temel paketler
   micromamba run -p "$ENV_PREFIX" pip install --no-cache-dir \
-    fastapi "uvicorn[standard]" python-multipart pillow pillow-heif opencv-python-headless \
-    scipy trimesh mediapipe pytest
+    fastapi "uvicorn[standard]" python-multipart pillow pillow-heif \
+    "numpy<2" "opencv-python-headless<4.12" "opencv-contrib-python<4.12" \
+    scipy trimesh mediapipe pytest gdown
 
   echo "[5/7] ~/.config/pixel3dmm/.env yapılandırılıyor..."
   mkdir -p "${HOME}/.config/pixel3dmm"
