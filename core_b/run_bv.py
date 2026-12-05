@@ -40,7 +40,7 @@ from core_b.complete_head import (
 from core_b.contract import InputView, load_inputs_manifest, save_core_outputs
 from product.flame_io import FlameModel
 
-PATCH_MARKER = "# [PLAN_B_PATCHED]"
+PATCH_MARKER = "# [PLAN_B_PATCHED_V2]"
 
 
 def apply_vggtface_patches(vggtface_dir: Path | str) -> List[str]:
@@ -48,12 +48,16 @@ def apply_vggtface_patches(vggtface_dir: Path | str) -> List[str]:
     root = Path(vggtface_dir)
     applied: List[str] = []
 
-    # 1. preprocess.py: pyfacer bbox_scale_factor + boş maske koruması
+    # 1. preprocess.py: pyfacer uint8 zorunluluğu + bbox_scale_factor + boş maske koruması
     pre_p = root / "preprocess.py"
     if pre_p.is_file():
         src = pre_p.read_text(encoding="utf-8")
         new_src = re.sub(r",?\s*bbox_scale_factor\s*=\s*1\.25", "", src)
-        # Boş maske bölme koruması: mask / mask.max() -> mask / max(mask.max(), 1e-8)
+        # farl.py unify_image_dtype() assert images.dtype == torch.uint8 gerektirir!
+        new_src = new_src.replace(
+            "mv_t = torch.from_numpy(mv518_rgb * 255.0).permute(2, 0, 1).unsqueeze(0).cuda()",
+            "mv_t = torch.from_numpy(float01_to_u8(mv518_rgb)).permute(2, 0, 1).unsqueeze(0).cuda()",
+        )
         new_src = re.sub(
             r"(\bmask\b)\s*/\s*(\bmask\.max\(\))",
             r"\1 / (float(\2) if float(\2) > 0 else 1.0)",
@@ -61,20 +65,34 @@ def apply_vggtface_patches(vggtface_dir: Path | str) -> List[str]:
         )
         if new_src != src:
             pre_p.write_text(new_src, encoding="utf-8")
-            applied.append("preprocess.py: bbox_scale_factor & zero-mask guard")
+            applied.append("preprocess.py: uint8 facer fix & zero-mask guard")
 
-    # 2. vggtface_infer.py: exact cameras + full v_largesteps + template_vertices + re-raise yaması
+    # 2. vggtface_infer.py: exact cameras + full v_largesteps + template_vertices + KNN boş görüş koruması + re-raise
     inf_p = root / "vggtface_infer.py"
     if inf_p.is_file():
         src = inf_p.read_text(encoding="utf-8")
-        if PATCH_MARKER not in src:
-            # 2a. Sessiz hata yutma engeli: except Exception as e: print(e) -> raise
+        new_src = src
+        # 2a. Boş maskeli (örn. aşırı 90° profil) tek bir görüş tüm hattı çökertmesin
+        knn_line = "                nbrs = NearestNeighbors(n_neighbors=KNN, algorithm='auto').fit(valid_uvs)"
+        if knn_line in new_src and "len(valid_uvs) < KNN" not in new_src:
+            knn_guard = (
+                "                if len(valid_uvs) < KNN:\n"
+                "                    points_3d.append(np.zeros((len(uvs_array), 3), dtype=np.float64))\n"
+                "                    pred_vis_scores.append(np.zeros((len(uvs_array),), dtype=np.float64))\n"
+                "                    pred_tracks.append(np.zeros((len(uvs_array), 2), dtype=np.float64))\n"
+                "                    continue\n"
+                + knn_line
+            )
+            new_src = new_src.replace(knn_line, knn_guard, 1)
+
+        if "# [PLAN_B_PATCHED" not in new_src:
+            # 2b. Sessiz hata yutma engeli: except Exception as e: print(e) -> raise
             new_src = re.sub(
                 r"(except\s+Exception\s+as\s+(\w+)\s*:\s*\n([ \t]+)print\([^\n]+\))",
                 r"\1\n\3raise  " + PATCH_MARKER,
-                src,
+                new_src,
             )
-            # 2b. o3d.io.write_triangle_mesh(largesteps_mesh_path, ...) hemen arkasına
+            # 2c. o3d.io.write_triangle_mesh(largesteps_mesh_path, ...) hemen arkasına
             #     kameralar + ağız silinmeden önceki tam v_largesteps + şablonu kaydet
             target_line = "o3d.io.write_triangle_mesh(largesteps_mesh_path, final_mesh_largesteps)"
             if target_line in new_src:
@@ -94,8 +112,10 @@ def apply_vggtface_patches(vggtface_dir: Path | str) -> List[str]:
                 new_src = new_src.replace(target_line, hook, 1)
             else:
                 new_src = f"{PATCH_MARKER}\n" + new_src
+
+        if new_src != src:
             inf_p.write_text(new_src, encoding="utf-8")
-            applied.append("vggtface_infer.py: plan_b_bv_outputs.npz + re-raise")
+            applied.append("vggtface_infer.py: KNN guard + plan_b_bv_outputs.npz + re-raise")
 
     return applied
 
