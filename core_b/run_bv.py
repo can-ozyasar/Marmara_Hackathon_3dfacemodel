@@ -63,42 +63,39 @@ def apply_vggtface_patches(vggtface_dir: Path | str) -> List[str]:
             pre_p.write_text(new_src, encoding="utf-8")
             applied.append("preprocess.py: bbox_scale_factor & zero-mask guard")
 
-    # 2. vggtface_infer.py: kamera + vertex haritası kaydı + sessiz except kaldırma
+    # 2. vggtface_infer.py: exact cameras + full v_largesteps + template_vertices + re-raise yaması
     inf_p = root / "vggtface_infer.py"
     if inf_p.is_file():
         src = inf_p.read_text(encoding="utf-8")
         if PATCH_MARKER not in src:
-            # Sessiz hata yutma engeli: except Exception as e: print(...) -> raise
+            # 2a. Sessiz hata yutma engeli: except Exception as e: print(e) -> raise
             new_src = re.sub(
                 r"(except\s+Exception\s+as\s+(\w+)\s*:\s*\n([ \t]+)print\([^\n]+\))",
                 r"\1\n\3raise  " + PATCH_MARKER,
                 src,
             )
-            # result.ply yazımından hemen sonra kameraları (varsa) kaydet
-            hook = (
-                "\n"
-                f"        {PATCH_MARKER} save cameras if available\n"
-                "        try:\n"
-                "            _cam_payload = {}\n"
-                "            for _k in ('extrinsics', 'intrinsics', 'cam_extrinsics', 'cam_intrinsics', 'image_names'):\n"
-                "                if _k in locals() and locals()[_k] is not None:\n"
-                "                    _cam_payload[_k] = locals()[_k]\n"
-                "            if _cam_payload:\n"
-                "                import numpy as _np\n"
-                "                _np.savez(os.path.join(base_path, 'cameras.npz'), **_cam_payload)\n"
-                "        except Exception as _ce:\n"
-                "            print('[PlanB warn] cameras.npz kaydedilemedi:', _ce)\n"
-            )
-            if "result.ply" in new_src:
-                new_src = new_src.replace(
-                    "write_triangle_mesh(",
-                    f"# {PATCH_MARKER}\n" + "write_triangle_mesh(",
-                    1,
+            # 2b. o3d.io.write_triangle_mesh(largesteps_mesh_path, ...) hemen arkasına
+            #     kameralar + ağız silinmeden önceki tam v_largesteps + şablonu kaydet
+            target_line = "o3d.io.write_triangle_mesh(largesteps_mesh_path, final_mesh_largesteps)"
+            if target_line in new_src:
+                hook = (
+                    target_line
+                    + f"\n                {PATCH_MARKER}\n"
+                    + "                _pb_ext, _pb_int = extract_extri_intri_from_reconstruction(reconstruction)\n"
+                    + "                np.savez(\n"
+                    + "                    os.path.join(BASE_PATH, 'plan_b_bv_outputs.npz'),\n"
+                    + "                    extrinsics=_pb_ext,\n"
+                    + "                    intrinsics=_pb_int,\n"
+                    + "                    v_largesteps=np.asarray(v_largesteps, dtype=np.float64),\n"
+                    + "                    template_vertices=np.asarray(template_vertices, dtype=np.float64),\n"
+                    + "                    template_faces=np.asarray(template_faces, dtype=np.int32),\n"
+                    + "                )"
                 )
-            if PATCH_MARKER not in new_src:
+                new_src = new_src.replace(target_line, hook, 1)
+            else:
                 new_src = f"{PATCH_MARKER}\n" + new_src
             inf_p.write_text(new_src, encoding="utf-8")
-            applied.append("vggtface_infer.py: re-raise & patch marker")
+            applied.append("vggtface_infer.py: plan_b_bv_outputs.npz + re-raise")
 
     return applied
 
@@ -243,24 +240,37 @@ def run_bv_pipeline(
         )
         timings["infer"] = time.perf_counter() - t0
 
-        result_ply = pre_dir / "result.ply"
-        if not result_ply.is_file():
-            raise FileNotFoundError(f"VGGTFace result.ply üretmedi: {result_ply}")
+        bv_out_npz = pre_dir / "plan_b_bv_outputs.npz"
+        if bv_out_npz.is_file():
+            bv_data = np.load(bv_out_npz, allow_pickle=True)
+            src_verts = np.asarray(bv_data["v_largesteps"], dtype=np.float64)
+            tmpl_verts = np.asarray(bv_data["template_vertices"], dtype=np.float64)
+            src_faces = np.asarray(bv_data["template_faces"], dtype=np.int64)
+            exts = np.asarray(bv_data["extrinsics"], dtype=np.float64)
+            ints = np.asarray(bv_data["intrinsics"], dtype=np.float64)
+        else:
+            result_ply = pre_dir / "result.ply"
+            if not result_ply.is_file():
+                raise FileNotFoundError(f"VGGTFace çıktı üretmedi: {bv_out_npz} veya {result_ply}")
+            res_mesh = trimesh.load(str(result_ply), process=False)
+            src_verts = np.asarray(res_mesh.vertices, dtype=np.float64)
+            tmpl_verts = src_verts
+            src_faces = np.asarray(res_mesh.faces, dtype=np.int64)
+            exts, ints = None, None
 
-        res_mesh = trimesh.load(str(result_ply), process=False)
-        src_verts = np.asarray(res_mesh.vertices, dtype=np.float64)
-        src_faces = np.asarray(res_mesh.faces, dtype=np.int64)
-
-        # Barisentrik şablon eşlemesi (önbellekli veya ilk çalıştırmada hesaplanır)
+        # Barisentrik şablon eşlemesi (template_vertices -> FLAME 2023 Open face maskesi, 1 kez önbelleklenir)
         t0 = time.perf_counter()
         cache_p = Path(mapping_cache_path) if mapping_cache_path else (repo_root / "assets" / "template" / "bv_face_mapping.npz")
         if cache_p.is_file():
             mapping = BarycentricFaceMapping.load(cache_p)
         else:
-            # İlk çalıştırmada VGGTFace çıktısını FLAME şablonuyla hizala
             face_idx = flame.masks.get("face", np.arange(flame.v_template.shape[0], dtype=np.int32))
             mapping = build_barycentric_face_mapping(
-                flame.v_template, face_idx, src_verts, src_faces, max_match_dist_m=0.015
+                flame.v_template, face_idx, tmpl_verts, src_faces, max_match_dist_m=0.012
+            )
+            print(
+                f"[B-V Mapping] matched={len(mapping.flame_vertex_indices)} FLAME face verts, "
+                f"mean={mapping.mean_dist_mm:.3f}mm, max={mapping.max_dist_mm:.3f}mm"
             )
             mapping.save(cache_p)
 
@@ -275,35 +285,32 @@ def run_bv_pipeline(
             blend_band_m=0.014,
             nostril_vertex_indices=nostril_idx,
         )
+        print(
+            f"[B-V CompleteHead] interior_mean_err={completed.interior_mean_err_mm:.3f}mm, "
+            f"sigma={completed.sigma:.4f}"
+        )
         timings["complete_head"] = time.perf_counter() - t0
 
-        # Kameralar: cameras.npz varsa 2 adımlı kesin dönüşüm, yoksa PnP yedeği
+        # Kameralar: TopBA extrinsics/intrinsics varsa 2 adımlı kesin dönüşüm, yoksa PnP yedeği
         t0 = time.perf_counter()
-        cams_npz = pre_dir / "cameras.npz"
         cameras: List[Dict[str, Any]] = []
-        if cams_npz.is_file():
-            cd = np.load(cams_npz, allow_pickle=True)
-            ext_key = "extrinsics" if "extrinsics" in cd else "cam_extrinsics"
-            int_key = "intrinsics" if "intrinsics" in cd else "cam_intrinsics"
-            if ext_key in cd and int_key in cd:
-                exts = np.asarray(cd[ext_key], dtype=np.float64)
-                ints = np.asarray(cd[int_key], dtype=np.float64)
-                for i, view in enumerate(views[: min(len(views), len(exts))]):
-                    K_orig = uncrop_intrinsics(ints[i], boxes[view.image], target_size=518)
-                    R_new, t_new = transform_camera_similarity(
-                        exts[i][:3, :3], exts[i][:3, 3], completed.sigma, completed.Q, completed.T
-                    )
-                    cameras.append(
-                        {
-                            "image": view.image,
-                            "width": view.width,
-                            "height": view.height,
-                            "K": K_orig.tolist(),
-                            "R": R_new.tolist(),
-                            "t": t_new.tolist(),
-                            "kind": view.kind,
-                        }
-                    )
+        if exts is not None and ints is not None:
+            for i, view in enumerate(views[: min(len(views), len(exts))]):
+                K_orig = uncrop_intrinsics(ints[i], boxes[view.image], target_size=518)
+                R_new, t_new = transform_camera_similarity(
+                    exts[i][:3, :3], exts[i][:3, 3], completed.sigma, completed.Q, completed.T
+                )
+                cameras.append(
+                    {
+                        "image": view.image,
+                        "width": view.width,
+                        "height": view.height,
+                        "K": K_orig.tolist(),
+                        "R": R_new.tolist(),
+                        "t": t_new.tolist(),
+                        "kind": view.kind,
+                    }
+                )
 
         if not cameras:
             emb_path = Path(flame_dir) / "mediapipe_landmark_embedding.npz"
@@ -315,7 +322,7 @@ def run_bv_pipeline(
                 )
                 warnings.extend(pnp_warns)
             else:
-                raise RuntimeError("B-V cameras.npz yok ve PnP yedeği yapılandırılmamış.")
+                raise RuntimeError("B-V kameraları kaydedilemedi ve PnP yedeği yapılandırılmamış.")
         timings["cameras"] = time.perf_counter() - t0
 
     timings["total"] = time.perf_counter() - t0_all
