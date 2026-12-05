@@ -52,3 +52,51 @@ def test_v4_seam_continuity_and_gutter(tmp_path):
 
     # Gutter: dokuda saf siyah texel kalmamalı
     assert int((tex.max(axis=-1) == 0).sum()) == 0
+
+
+def test_align_and_match_ba_cameras_dropped_views():
+    """BA öncesi düşen görüşler ([2, 3, 4]) başka kameraya kaymamalı ve BA uzayına taşınmalı."""
+    from core_b.camera_utils import (
+        align_and_match_ba_cameras,
+        project_points_opencv,
+        transform_camera_similarity,
+    )
+
+    rng = np.random.default_rng(42)
+    n_views = 12
+    orig_exts = np.zeros((n_views, 3, 4), dtype=np.float64)
+    orig_ints = np.zeros((n_views, 3, 3), dtype=np.float64)
+
+    for i in range(n_views):
+        yaw = np.deg2rad(-90.0 + 15.0 * i)
+        c, s = np.cos(yaw), np.sin(yaw)
+        R = np.array([[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]], dtype=np.float64)
+        cam_c = np.array([0.45 * np.sin(yaw), 0.02 * (i - 5), 0.45 * np.cos(yaw)], dtype=np.float64)
+        orig_exts[i, :3, :3] = R
+        orig_exts[i, :3, 3] = -R @ cam_c
+        orig_ints[i] = np.array([[620.0, 0.0, 259.0], [0.0, 620.0, 259.0], [0.0, 0.0, 1.0]])
+
+    # Pycolmap BA sahneyi ölçekleyip ötelemiş olsun, ve [2, 3, 4] görüşleri düşürülmüş olsun
+    s_true = 0.58
+    Q_true = np.eye(3, dtype=np.float64)
+    T_true = np.array([0.03, -0.02, 0.11], dtype=np.float64)
+
+    kept_idx = [0, 1, 5, 6, 7, 8, 9, 10, 11]
+    ba_exts = np.zeros((len(kept_idx), 3, 4), dtype=np.float64)
+    ba_ints = orig_ints[kept_idx].copy()
+    for k, i in enumerate(kept_idx):
+        Rk, tk = transform_camera_similarity(orig_exts[i, :3, :3], orig_exts[i, :3, 3], s_true, Q_true, T_true)
+        ba_exts[k, :3, :3] = Rk
+        ba_exts[k, :3, 3] = tk
+
+    full_e, full_k, refined = align_and_match_ba_cameras(orig_exts, orig_ints, ba_exts, ba_ints)
+    assert refined.tolist() == [True, True, False, False, False, True, True, True, True, True, True, True]
+
+    # Düşürülen görüşler (2, 3, 4) kendi gerçek 2D izdüşümlerini birebir korumalı!
+    pts_orig = rng.uniform(-0.08, 0.08, size=(20, 3))
+    pts_ba = s_true * (pts_orig @ Q_true.T) + T_true[None, :]
+    for dropped_i in (2, 3, 4):
+        uv_ref, _ = project_points_opencv(pts_orig, orig_ints[dropped_i], orig_exts[dropped_i, :3, :3], orig_exts[dropped_i, :3, 3])
+        uv_got, _ = project_points_opencv(pts_ba, full_k[dropped_i], full_e[dropped_i, :3, :3], full_e[dropped_i, :3, 3])
+        assert np.max(np.abs(uv_ref - uv_got)) < 1e-4
+

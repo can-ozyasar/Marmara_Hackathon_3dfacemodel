@@ -21,6 +21,7 @@ from PIL import Image
 
 from core_b.camera_utils import (
     SquareCropBox,
+    align_and_match_ba_cameras,
     compute_head_crop_box,
     crop_and_resize_image,
     transform_camera_similarity,
@@ -137,11 +138,26 @@ class PersistentBVEngine:
             if self.mapping_cache_path.is_file():
                 self.mapping = BarycentricFaceMapping.load(self.mapping_cache_path)
 
-            # 2. VGGTFace şablonu (1->4 alt bölünmüş yüz veya ham şablon)
+            # 2. VGGTFace şablonu (1372 -> 5346 vertex 1->4 alt bölme + UV)
             tmpl_mesh = trimesh.load(str(self.vf_dir / "assets" / "flame_template.ply"), process=False)
-            self._template_vertices = np.asarray(tmpl_mesh.vertices, dtype=np.float64)
-            self._template_faces = np.asarray(tmpl_mesh.faces, dtype=np.int32)
-            self._uvs_array = np.load(str(self.vf_dir / "assets" / "flame_template_uvs.npy"))
+            raw_tv = np.asarray(tmpl_mesh.vertices, dtype=np.float64)
+            raw_tf = np.asarray(tmpl_mesh.faces, dtype=np.int32)
+            raw_uv = np.asarray(
+                np.load(str(self.vf_dir / "assets" / "flame_template_uvs.npy")), dtype=np.float64
+            )
+            if raw_tv.shape[0] < 3000 and raw_tv.shape[0] == raw_uv.shape[0]:
+                vu_sub, f_sub = trimesh.remesh.subdivide(np.column_stack([raw_tv, raw_uv]), raw_tf)
+                self._template_vertices = np.asarray(vu_sub[:, :3], dtype=np.float64)
+                self._uvs_array = np.asarray(vu_sub[:, 3:5], dtype=np.float64)
+                self._template_faces = np.asarray(f_sub, dtype=np.int32)
+            else:
+                self._template_vertices = raw_tv
+                self._template_faces = raw_tf
+                self._uvs_array = raw_uv
+
+            # Önbellekteki eşleme farklı bir şablon indekslemesine aitse yeniden üretmek üzere sıfırla
+            if self.mapping is not None and int(self.mapping.src_face_indices.max()) >= len(self._template_faces):
+                self.mapping = None
 
             # 3. GPU modelleri (tek sefer yüklenir!)
             device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -381,8 +397,23 @@ class PersistentBVEngine:
 
         image_size = np.array([518, 518])
         track_mask = vis_stack > 0.5
-        extrinsic_cur = extrinsic
-        intrinsic_cur = intrinsic
+        orig_extrinsic = np.asarray(extrinsic, dtype=np.float64).copy()
+        orig_intrinsic = np.asarray(intrinsic, dtype=np.float64).copy()
+
+        # VGGTFace ile birebir: iz sayısı < 100 olan aşırı profil görüşlerini BA'dan ayır
+        seed_proj, _ = vf.project_3D_points_np(points_seed, orig_extrinsic, orig_intrinsic)
+        seed_err = np.sqrt(np.sum((seed_proj - trk_stack) ** 2, axis=-1))
+        inlier_counts = np.sum((seed_err < mx_reproj_error) & track_mask, axis=1)
+        keep_mask = inlier_counts >= 100
+        if int(keep_mask.sum()) < 3:
+            top_idx = np.argsort(-inlier_counts)[: min(3, n_views)]
+            keep_mask = np.zeros(n_views, dtype=bool)
+            keep_mask[top_idx] = True
+
+        extrinsic_cur = orig_extrinsic[keep_mask]
+        intrinsic_cur = orig_intrinsic[keep_mask]
+        trk_ba = trk_stack[keep_mask]
+        mask_ba = track_mask[keep_mask]
         ba_options = pycolmap.BundleAdjustmentOptions()
         v_largesteps = points_seed
 
@@ -391,9 +422,9 @@ class PersistentBVEngine:
                 points_seed,
                 extrinsic_cur,
                 intrinsic_cur,
-                trk_stack,
+                trk_ba,
                 image_size,
-                masks=track_mask,
+                masks=mask_ba,
                 max_reproj_error=mx_reproj_error,
                 shared_camera=False,
                 camera_type="SIMPLE_PINHOLE",
@@ -418,9 +449,28 @@ class PersistentBVEngine:
         exts, ints = vf.extract_extri_intri_from_reconstruction(reconstruction)
         timings["vggt_and_topba"] = time.perf_counter() - t0
 
-        # Tam kafa tamamlama
+        # Tam kafa tamamlama (önbellek şablon sırası kontrolü ile)
         t0 = time.perf_counter()
-        if self.mapping is None:
+        need_rebuild = self.mapping is None
+        if self.mapping is not None:
+            # Şablon üçgen indeksleri bu alt bölme sırasıyla uyumlu mu kontrol et
+            tri_chk = self._template_vertices[self._template_faces[self.mapping.src_face_indices]]
+            mapped_chk = np.einsum("mi,mij->mj", self.mapping.bary_coords, tri_chk)
+            from core_b.camera_utils import apply_similarity, fit_similarity_umeyama
+
+            s_c, Q_c, T_c = fit_similarity_umeyama(
+                mapped_chk, self.flame.v_template[self.mapping.flame_vertex_indices]
+            )
+            chk_err = np.mean(
+                np.linalg.norm(
+                    apply_similarity(mapped_chk, s_c, Q_c, T_c)
+                    - self.flame.v_template[self.mapping.flame_vertex_indices],
+                    axis=1,
+                )
+            ) * 1000.0
+            if chk_err > 6.0:
+                need_rebuild = True
+        if need_rebuild:
             face_idx = self.flame.masks.get("face", np.arange(self.flame.v_template.shape[0], dtype=np.int32))
             self.mapping = build_uv_barycentric_face_mapping(
                 self.flame, face_idx, self._uvs_array, self._template_vertices, self._template_faces
@@ -439,29 +489,15 @@ class PersistentBVEngine:
         )
         timings["complete_head"] = time.perf_counter() - t0
 
-        # SO(3) kamera eşleme + orijinal çözünürlüğe dönüşüm
+        # SO(3) kamera eşleme + BA dışı görüşleri Umeyama ile BA uzayına hizala
         t0 = time.perf_counter()
-        ba_matched: Dict[int, Tuple[np.ndarray, np.ndarray]] = {}
-        used_orig = set()
-        for k in range(len(exts)):
-            R_ba = exts[k][:3, :3]
-            best_i, best_score = -1, -1e9
-            for i in range(min(len(views), len(extrinsic))):
-                if i in used_orig:
-                    continue
-                rot_sim = float(np.trace(R_ba @ extrinsic[i][:3, :3].T))
-                t_dist = float(np.linalg.norm(exts[k][:3, 3] - extrinsic[i][:3, 3]))
-                score = rot_sim - 0.1 * t_dist
-                if score > best_score:
-                    best_score = score
-                    best_i = i
-            if best_i >= 0 and best_score > 2.5:
-                ba_matched[best_i] = (exts[k], ints[k])
-                used_orig.add(best_i)
+        full_exts, full_ints, ba_refined = align_and_match_ba_cameras(
+            orig_extrinsic, orig_intrinsic, exts, ints
+        )
 
         cameras: List[Dict[str, Any]] = []
         for i, view in enumerate(views):
-            ext_i, int_i = ba_matched.get(i, (extrinsic[i], intrinsic[i]))
+            ext_i, int_i = full_exts[i], full_ints[i]
             K_orig = uncrop_intrinsics(int_i, boxes[view.image], target_size=518)
             R_new, t_new = transform_camera_similarity(
                 ext_i[:3, :3], ext_i[:3, 3], completed.sigma, completed.Q, completed.T
@@ -475,6 +511,7 @@ class PersistentBVEngine:
                     "R": R_new.tolist(),
                     "t": t_new.tolist(),
                     "kind": view.kind,
+                    "ba_refined": bool(ba_refined[i]),
                 }
             )
         timings["cameras"] = time.perf_counter() - t0

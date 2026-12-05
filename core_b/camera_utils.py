@@ -257,3 +257,104 @@ def estimate_intrinsics_from_exif(
         ],
         dtype=np.float64,
     )
+
+
+def align_and_match_ba_cameras(
+    orig_exts: np.ndarray,
+    orig_ints: np.ndarray,
+    ba_exts: np.ndarray,
+    ba_ints: np.ndarray,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """BA sonrası kameraları orijinal görüş indekslerine eşler ve düşen görüşleri BA uzayına hizalar.
+
+    VGGTFace BA öncesinde düşük iz sayısına sahip profil görüşlerini (`drop view before BA`)
+    çıkarabilir ve Pycolmap sahne ölçeğini/konumunu değiştirebilir. Bu fonksiyon:
+    1. Her BA kamerasını `SO(3)` dönme yakınlığıyla (`trace(R_ba @ R_orig^T)`) gerçek görüşüne eşler.
+    2. Eşleşen kameraların 3D merkez + eksen uçlarından Umeyama benzerliği `(s_ba, Q_ba, T_ba)` çözer.
+    3. BA dışı kalan görüşlerin ön-BA kameralarını bu benzerlikle tam BA uzayına taşır.
+
+    Dönüş: `(full_exts (N,3,4), full_ints (N,3,3), ba_refined (N,) bool)`
+    """
+    orig_e = np.asarray(orig_exts, dtype=np.float64)
+    orig_k = np.asarray(orig_ints, dtype=np.float64)
+    ba_e = np.asarray(ba_exts, dtype=np.float64)
+    ba_k = np.asarray(ba_ints, dtype=np.float64)
+    n_orig = orig_e.shape[0]
+    n_ba = ba_e.shape[0]
+
+    # N == M ise birebir eşleşme (düşen görüş yok)
+    ba_matched: dict[int, int] = {}
+    if n_ba == n_orig:
+        for i in range(n_orig):
+            ba_matched[i] = i
+    else:
+        used_orig: set[int] = set()
+        for k in range(n_ba):
+            R_ba = ba_e[k, :3, :3]
+            best_i, best_score = -1, -1e9
+            for i in range(n_orig):
+                if i in used_orig:
+                    continue
+                R_o = orig_e[i, :3, :3]
+                rot_sim = float(np.trace(R_ba @ R_o.T))
+                t_dist = float(np.linalg.norm(ba_e[k, :3, 3] - orig_e[i, :3, 3]))
+                score = rot_sim - 0.05 * t_dist
+                if score > best_score:
+                    best_score = score
+                    best_i = i
+            if best_i >= 0 and best_score > 1.8:
+                ba_matched[best_i] = k
+                used_orig.add(best_i)
+
+    # Eşleşen kameralardan kesin ön-BA -> son-BA 3D benzerlik dönüşümü:
+    # R_b = R_o @ Q.T => Q = R_b.T @ R_o ve kamera merkezleri için c_b = s * (Q @ c_o) + T
+    s_ba, Q_ba, T_ba = 1.0, np.eye(3, dtype=np.float64), np.zeros(3, dtype=np.float64)
+    if len(ba_matched) >= 1 and len(ba_matched) < n_orig:
+        M = np.zeros((3, 3), dtype=np.float64)
+        c_src = []
+        c_dst = []
+        for i_orig, k_ba in sorted(ba_matched.items()):
+            R_o, t_o = orig_e[i_orig, :3, :3], orig_e[i_orig, :3, 3]
+            R_b, t_b = ba_e[k_ba, :3, :3], ba_e[k_ba, :3, 3]
+            M += R_b.T @ R_o
+            c_src.append(-R_o.T @ t_o)
+            c_dst.append(-R_b.T @ t_b)
+        U, _, Vt = np.linalg.svd(M)
+        S_det = np.eye(3, dtype=np.float64)
+        if np.linalg.det(U) * np.linalg.det(Vt) < 0:
+            S_det[2, 2] = -1.0
+        Q_ba = U @ S_det @ Vt
+
+        u_pts = np.asarray(c_src, dtype=np.float64) @ Q_ba.T
+        v_pts = np.asarray(c_dst, dtype=np.float64)
+        u_mean = u_pts.mean(axis=0)
+        v_mean = v_pts.mean(axis=0)
+        du = u_pts - u_mean
+        dv = v_pts - v_mean
+        denom = float(np.sum(du * du))
+        if len(ba_matched) >= 2 and denom > 1e-12:
+            s_cand = float(np.sum(du * dv) / denom)
+            if s_cand > 1e-4:
+                s_ba = s_cand
+        T_ba = v_mean - s_ba * u_mean
+
+    full_e = np.zeros((n_orig, 3, 4), dtype=np.float64)
+    full_k = np.zeros((n_orig, 3, 3), dtype=np.float64)
+    refined = np.zeros(n_orig, dtype=bool)
+
+    for i in range(n_orig):
+        if i in ba_matched:
+            k = ba_matched[i]
+            full_e[i] = ba_e[k, :3, :4]
+            full_k[i] = ba_k[k, :3, :3]
+            refined[i] = True
+        else:
+            R_aligned, t_aligned = transform_camera_similarity(
+                orig_e[i, :3, :3], orig_e[i, :3, 3], s_ba, Q_ba, T_ba
+            )
+            full_e[i, :3, :3] = R_aligned
+            full_e[i, :3, 3] = t_aligned
+            full_k[i] = orig_k[i, :3, :3]
+            refined[i] = False
+
+    return full_e, full_k, refined

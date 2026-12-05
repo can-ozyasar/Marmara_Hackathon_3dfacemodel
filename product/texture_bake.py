@@ -289,6 +289,16 @@ def bake_multiview_texture(
     tex_pos = np.einsum("ni,nij->nj", b, v64[tri_vid])
     tex_nrm = np.einsum("ni,nij->nj", b, vn[tri_vid])
     tex_nrm /= np.maximum(np.linalg.norm(tex_nrm, axis=1, keepdims=True), 1e-12)
+    vt64 = np.asarray(vt, dtype=np.float64)
+    ft64 = np.asarray(ft, dtype=np.int64)
+    tex_uv = np.einsum("ni,nij->nj", b, vt64[ft64[f_idx]])  # FLAME UV [0, 1]^2
+    # FLAME UV atlasında sol/sağ göz küreleri üst köşe adalarındadır: yan açıların göz kapağı
+    # derisini iris/sklera üzerine sızdırmasını engellemek için işaretlenir.
+    is_eyeball_tex = (tex_uv[:, 1] > 0.835) & ((tex_uv[:, 0] < 0.15) | (tex_uv[:, 0] > 0.85))
+    has_front_cam = any(
+        str(c.get("kind", "")) == "front" and ( Path(inputs_dir) / str(c["image"]) ).is_file()
+        for c in cameras
+    )
     n_tex = tex_pos.shape[0]
     in_root = Path(inputs_dir)
 
@@ -346,7 +356,12 @@ def bake_multiview_texture(
         # Yumuşak açı tabanı: 0.15..0.35 arası grazing bölgede ağırlık sıfıra iner (kenar halesi yok)
         nd = np.clip(ndotv[vis_idx], 0.0, 1.0)
         ang_w = np.power(nd, float(angle_power)) * _smoothstep(0.15, 0.35, nd)
-        w_view = (ang_w * border_w * _KIND_BOOST.get(kind, 1.0)).astype(np.float64)
+        ba_mult = 1.0 if bool(cam.get("ba_refined", True)) else 0.30
+        w_view = (ang_w * border_w * _KIND_BOOST.get(kind, 1.0) * ba_mult).astype(np.float64)
+        if has_front_cam and kind != "front":
+            eb_sub = is_eyeball_tex[vis_idx]
+            if np.any(eb_sub):
+                w_view[eb_sub] *= 0.015
 
         views.append({"idx": vis_idx, "col": sampled, "w": w_view, "kind": kind})
 

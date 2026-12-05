@@ -27,6 +27,7 @@ from PIL import Image
 
 from core_b.camera_utils import (
     SquareCropBox,
+    align_and_match_ba_cameras,
     compute_head_crop_box,
     crop_and_resize_image,
     transform_camera_similarity,
@@ -41,7 +42,7 @@ from core_b.complete_head import (
 from core_b.contract import InputView, load_inputs_manifest, save_core_outputs
 from product.flame_io import FlameModel
 
-PATCH_MARKER = "# [PLAN_B_PATCHED_V4]"
+PATCH_MARKER = "# [PLAN_B_PATCHED_V5]"
 
 
 def apply_vggtface_patches(vggtface_dir: Path | str) -> List[str]:
@@ -86,7 +87,17 @@ def apply_vggtface_patches(vggtface_dir: Path | str) -> List[str]:
             )
             new_src = new_src.replace(knn_line, knn_guard, 1)
 
-        # 2b/2c: Eski yamayı (varsa) taze V3 kamera-isim eşlemeli yama ile güncelle
+        # 2b/2c: Ön-BA 12 kamerayı (`_pb_orig_ext/_int`) `drop view before BA` silmeden ÖNCE sakla!
+        stack_line = "            points_3d = np.stack(points_3d, axis=0)"
+        if stack_line in new_src and "_pb_orig_ext =" not in new_src:
+            new_src = new_src.replace(
+                stack_line,
+                "            _pb_orig_ext = np.asarray(extrinsic, dtype=np.float64).copy()\n"
+                "            _pb_orig_int = np.asarray(intrinsic, dtype=np.float64).copy()\n"
+                + stack_line,
+                1,
+            )
+
         if PATCH_MARKER not in new_src:
             # Sessiz hata yutma engeli
             if "raise  # [PLAN_B_PATCHED" not in new_src:
@@ -95,10 +106,14 @@ def apply_vggtface_patches(vggtface_dir: Path | str) -> List[str]:
                     r"\1\n\3raise  " + PATCH_MARKER,
                     new_src,
                 )
-            # Eski hook bloğunu temizleyip V3 hook'u ekle
+            # Eski hook bloğunu temizleyip V5 hook'u ekle
             target_line = "o3d.io.write_triangle_mesh(largesteps_mesh_path, final_mesh_largesteps)"
             if target_line in new_src:
-                # Eğer daha önce V1/V2 hook eklendiyse onu kes
+                new_src = re.sub(
+                    r"\n                # \[PLAN_B_PATCHED[^\n]*\n                _pb_ext,[\s\S]*?template_uvs=np\.asarray\(uvs_array, dtype=np\.float64\),\n                \)",
+                    "",
+                    new_src,
+                )
                 new_src = re.sub(
                     r"\n                # \[PLAN_B_PATCHED[^\n]*\n                _pb_ext,[\s\S]*?template_faces=np\.asarray\(template_faces, dtype=np\.int32\),\n                \)",
                     "",
@@ -116,8 +131,8 @@ def apply_vggtface_patches(vggtface_dir: Path | str) -> List[str]:
                     + "                    intrinsics=_pb_int,\n"
                     + "                    ba_image_ids=np.asarray(_pb_ids, dtype=np.int64),\n"
                     + "                    ba_image_names=np.asarray(_pb_names, dtype=object),\n"
-                    + "                    vggt_extrinsics=np.asarray(extrinsic, dtype=np.float64),\n"
-                    + "                    vggt_intrinsics=np.asarray(intrinsic, dtype=np.float64),\n"
+                    + "                    vggt_extrinsics=(_pb_orig_ext if '_pb_orig_ext' in locals() else np.asarray(extrinsic, dtype=np.float64)),\n"
+                    + "                    vggt_intrinsics=(_pb_orig_int if '_pb_orig_int' in locals() else np.asarray(intrinsic, dtype=np.float64)),\n"
                     + "                    v_largesteps=np.asarray(v_largesteps, dtype=np.float64),\n"
                     + "                    template_vertices=np.asarray(template_vertices, dtype=np.float64),\n"
                     + "                    template_faces=np.asarray(template_faces, dtype=np.int32),\n"
@@ -430,40 +445,32 @@ def run_bv_pipeline(
         )
         timings["complete_head"] = time.perf_counter() - t0
 
-        # Kameralar: TopBA sonrası düşen görüşlerde kayma OLMAMASI için
-        # her BA kamerasını en yakın dönme matrisli (trace(R_ba @ R_vggt^T)) VGGT görüşüne eşle!
+        # Kameralar: TopBA sonrası düşen görüşleri ön-BA 12 kameradan Umeyama ile BA uzayına hizala!
         t0 = time.perf_counter()
         cameras: List[Dict[str, Any]] = []
         if exts is not None and ints is not None:
-            ba_matched: Dict[int, Tuple[np.ndarray, np.ndarray]] = {}
-            if vggt_exts is not None and len(vggt_exts) >= len(exts):
-                used_orig = set()
-                for k in range(len(exts)):
-                    R_ba = exts[k][:3, :3]
-                    best_i, best_score = -1, -1e9
-                    for i in range(min(len(views), len(vggt_exts))):
-                        if i in used_orig:
-                            continue
-                        R_v = vggt_exts[i][:3, :3]
-                        # SO(3) yakınlığı: trace(R_ba @ R_v^T) ∈ [-1, 3], 3 = özdeş
-                        rot_sim = float(np.trace(R_ba @ R_v.T))
-                        t_dist = float(np.linalg.norm(exts[k][:3, 3] - vggt_exts[i][:3, 3]))
-                        score = rot_sim - 0.1 * t_dist
-                        if score > best_score:
-                            best_score = score
-                            best_i = i
-                    if best_i >= 0 and best_score > 2.5:
-                        ba_matched[best_i] = (exts[k], ints[k])
-                        used_orig.add(best_i)
-                print(f"[B-V Cameras] BA matched {len(ba_matched)}/{len(views)} views: {sorted(ba_matched.keys())}")
+            if vggt_exts is not None and vggt_ints is not None and len(vggt_exts) == len(views):
+                full_exts, full_ints, ba_refined = align_and_match_ba_cameras(
+                    vggt_exts, vggt_ints, exts, ints
+                )
+                print(
+                    f"[B-V Cameras] BA refined {int(ba_refined.sum())}/{len(views)} views: "
+                    f"{np.nonzero(ba_refined)[0].tolist()}"
+                )
+            else:
+                # Yedek: vggt_exts boyutu eşleşmiyorsa yalnızca BA kameralarını ilk eşleşenlere ata
+                full_exts = np.zeros((len(views), 3, 4), dtype=np.float64)
+                full_ints = np.zeros((len(views), 3, 3), dtype=np.float64)
+                ba_refined = np.zeros(len(views), dtype=bool)
+                for k in range(min(len(views), len(exts))):
+                    full_exts[k] = exts[k, :3, :4]
+                    full_ints[k] = ints[k, :3, :3]
+                    ba_refined[k] = True
 
             for i, view in enumerate(views):
-                pair = ba_matched.get(i)
-                if pair is None and vggt_exts is not None and vggt_ints is not None and i < len(vggt_exts):
-                    pair = (vggt_exts[i], vggt_ints[i])
-                if pair is None:
+                if not ba_refined[i] and np.allclose(full_ints[i], 0.0):
                     continue
-                ext_i, int_i = pair
+                ext_i, int_i = full_exts[i], full_ints[i]
                 K_orig = uncrop_intrinsics(int_i, boxes[view.image], target_size=518)
                 R_new, t_new = transform_camera_similarity(
                     ext_i[:3, :3], ext_i[:3, 3], completed.sigma, completed.Q, completed.T
@@ -477,6 +484,7 @@ def run_bv_pipeline(
                         "R": R_new.tolist(),
                         "t": t_new.tolist(),
                         "kind": view.kind,
+                        "ba_refined": bool(ba_refined[i]),
                     }
                 )
 
