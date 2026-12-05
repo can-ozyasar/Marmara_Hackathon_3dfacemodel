@@ -88,17 +88,25 @@ renderer.toneMappingExposure = 1.02;
 function createScene() {
   const s = new THREE.Scene();
   s.background = new THREE.Color(0x0d1526);
-  const hemi = new THREE.HemisphereLight(0xf8fafc, 0x334155, 1.35);
+  // 360° klinik stüdyo ışığı: doku zaten fotoğraftan gelen gölgeyi taşır; bu yüzden düz ve
+  // dengeli aydınlatma (arka kafa/boyun asla zifiri karanlık kalmaz, yüzde sert parlama olmaz).
+  const hemi = new THREE.HemisphereLight(0xffffff, 0x8a8f99, 1.55);
   s.add(hemi);
-  const key = new THREE.DirectionalLight(0xffffff, 1.15);
-  key.position.set(0.6, 0.8, 1.4);
+  const key = new THREE.DirectionalLight(0xffffff, 0.95);
+  key.position.set(0.5, 0.7, 1.4);
   s.add(key);
-  const fill = new THREE.DirectionalLight(0xe0f2fe, 0.55);
-  fill.position.set(-0.9, 0.2, 0.8);
+  const fill = new THREE.DirectionalLight(0xf1f5f9, 0.55);
+  fill.position.set(-1.0, 0.25, 0.7);
   s.add(fill);
-  const rim = new THREE.DirectionalLight(0xffffff, 0.45);
-  rim.position.set(0, 0.6, -1.2);
-  s.add(rim);
+  const backL = new THREE.DirectionalLight(0xffffff, 0.75);
+  backL.position.set(0.7, 0.4, -1.2);
+  s.add(backL);
+  const backR = new THREE.DirectionalLight(0xffffff, 0.75);
+  backR.position.set(-0.7, 0.4, -1.2);
+  s.add(backR);
+  const under = new THREE.DirectionalLight(0xffffff, 0.25);
+  under.position.set(0, -1.0, 0.4);
+  s.add(under);
   return s;
 }
 
@@ -353,6 +361,14 @@ async function loadGlbFromBlob(blob, filename = 'kisi1_before.glb') {
   const geomAfter = foundMesh.geometry.clone();
   const matBefore = foundMesh.material.clone();
   origMaterialAfter = foundMesh.material.clone();
+  // Eğik açılarda (profil, alt görünüm) keskin doku: anizotropik filtreleme
+  const maxAniso = renderer.capabilities.getMaxAnisotropy ? renderer.capabilities.getMaxAnisotropy() : 1;
+  for (const m of [matBefore, origMaterialAfter]) {
+    if (m.map) {
+      m.map.anisotropy = Math.min(8, maxAniso);
+      m.map.needsUpdate = true;
+    }
+  }
   heatmapMaterialAfter = new THREE.MeshStandardMaterial({
     vertexColors: true,
     roughness: 0.7,

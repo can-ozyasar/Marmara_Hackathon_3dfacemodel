@@ -1,14 +1,22 @@
-"""Çoklu fotoğraftan görünürlük ağırlıklı UV doku pişirme (`product/texture_bake.py`).
+"""Çoklu fotoğraftan görünürlük ağırlıklı UV doku pişirme — V4 "stüdyo" (`product/texture_bake.py`).
 
 Yarışma A2 kuralı:
 - Doku %100 kişinin KENDİ fotoğraflarından gelir (üretken/sentetik albedo YASAK).
-- Adımlar:
-  1. Sabit FLAME UV atlasında her texel'in 3D konum ve yüz normalini hesapla.
-  2. Her kamera görünümü için derinlik tamponu ile görünürlük testi (occlusion culling).
-  3. Görüş açısı kosinüsü `max(0, dot(n, view_dir))^3` + kenar yumuşatma + ön/profil önceliği.
-  4. Ön görünüme göre pozlama/renk dengeleme (kameralar arası dikiş izini azaltır).
-  5. Görülemeyen bölgeleri (arka kafa, kulak arkası, boyun altı) komşu piksellerden
-     çok ölçekli (push-pull) yayılımla dikişsiz doldur.
+  Görülmeyen bölgeler yalnızca kişinin kendi gözlenen piksellerinin 3D yüzey üzerinde
+  harmonik (Laplace) yayılımıyla doldurulur.
+
+V4 hattı:
+1. Sabit FLAME UV atlasında her texel'in 3D konumu / normali.
+2. Görüş başına derinlik testi + **siluet kenarı reddi** (5x5 min-filtreli derinlik): kulak
+   arkası / saç kenarında arka plan veya kulak pikseli sızmaz (zikzak merdiven biter).
+3. Yumuşak rampa ağırlıkları (sert %25 kesim yerine smoothstep) → renk lekesi geçişi yok.
+4. **Mesh üzerinde düşük frekanslı kazanç alanı** ile görüşler arası renk/pozlama dengeleme
+   (ön → 45° → 90° → video zinciri). Yüksek frekans (gözenek, kirpik, sakal) korunur.
+5. Alt boyunda yaka/tişört (beyaz) ve ceket (koyu) pikselleri cilt referansına göre bastırılır.
+6. Görülmeyen bölgeler (arka kafa, boyun altı) 5023 FLAME vertex grafında harmonik yayılımla
+   doldurulur. UV dikişinin iki yakası AYNI 3D vertex'i paylaştığı için arka kafa/boyun dikiş
+   çizgisi matematiksel olarak sıfır renk farkı verir.
+7. UV adaları dışına dolgu (gutter) → WebGL mipmap/bilinear örneklemesi siyaha düşmez.
 """
 
 from __future__ import annotations
@@ -17,9 +25,14 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageFilter
 
 from product.raster import build_or_load_uv_atlas_cache, rasterize_camera_depth
+
+
+# ----------------------------------------------------------------------------------------------
+# Temel yardımcılar
+# ----------------------------------------------------------------------------------------------
 
 
 def compute_vertex_normals(verts: np.ndarray, faces: np.ndarray) -> np.ndarray:
@@ -43,30 +56,58 @@ def _bilinear_sample(img: np.ndarray, u: np.ndarray, v: np.ndarray) -> np.ndarra
     y0 = np.clip(np.floor(v).astype(np.int32), 0, h - 1)
     x1 = np.clip(x0 + 1, 0, w - 1)
     y1 = np.clip(y0 + 1, 0, h - 1)
-
     fx = (u - x0)[:, None]
     fy = (v - y0)[:, None]
-
-    c00 = img[y0, x0]
-    c10 = img[y0, x1]
-    c01 = img[y1, x0]
-    c11 = img[y1, x1]
-
-    top = c00 * (1.0 - fx) + c10 * fx
-    bot = c01 * (1.0 - fx) + c11 * fx
+    top = img[y0, x0] * (1.0 - fx) + img[y0, x1] * fx
+    bot = img[y1, x0] * (1.0 - fx) + img[y1, x1] * fx
     return top * (1.0 - fy) + bot * fy
 
 
+def _smoothstep(e0: float, e1: float, x: np.ndarray) -> np.ndarray:
+    t = np.clip((np.asarray(x, dtype=np.float64) - e0) / max(e1 - e0, 1e-12), 0.0, 1.0)
+    return t * t * (3.0 - 2.0 * t)
+
+
+def _min_filter_2d(a: np.ndarray, radius: int) -> np.ndarray:
+    """Saf numpy kare min-filtre (ayrılabilir)."""
+    if radius <= 0:
+        return a
+    out = a
+    for axis in (0, 1):
+        pad = [(0, 0), (0, 0)]
+        pad[axis] = (radius, radius)
+        p = np.pad(out, pad, mode="edge")
+        n = out.shape[axis]
+        acc = np.take(p, np.arange(0, n), axis=axis)
+        for k in range(1, 2 * radius + 1):
+            acc = np.minimum(acc, np.take(p, np.arange(k, k + n), axis=axis))
+        out = acc
+    return out
+
+
+def _box_blur(a: np.ndarray, radius: int) -> np.ndarray:
+    """Integral görüntü ile hızlı kutu bulanıklığı (2D, float)."""
+    if radius <= 0:
+        return a.astype(np.float32)
+    x = a.astype(np.float64)
+    for axis in (0, 1):
+        n = x.shape[axis]
+        pad = [(0, 0)] * x.ndim
+        pad[axis] = (radius + 1, radius)
+        p = np.pad(x, pad, mode="edge")
+        c = np.cumsum(p, axis=axis)
+        hi = np.take(c, np.arange(2 * radius + 1, 2 * radius + 1 + n), axis=axis)
+        lo = np.take(c, np.arange(0, n), axis=axis)
+        x = (hi - lo) / float(2 * radius + 1)
+    return x.astype(np.float32)
+
+
 def _push_pull_inpaint(rgb: np.ndarray, mask: np.ndarray) -> np.ndarray:
-    """Boş texel'leri (`mask == False`) çok ölçekli piramit yayılımıyla dikişsiz doldurur."""
+    """Boş texel'leri (`mask == False`) çok ölçekli piramit yayılımıyla doldurur (gutter için)."""
     if np.all(mask):
         return rgb
-
-    # Piramit yukarıdan aşağıya ortalama yayılımı (saniyeler altında, pürüzsüz geçiş)
-    h, w, _ = rgb.shape
     pyr_c: List[np.ndarray] = [rgb.astype(np.float32) * mask[:, :, None].astype(np.float32)]
     pyr_w: List[np.ndarray] = [mask.astype(np.float32)]
-
     cur_c, cur_w = pyr_c[0], pyr_w[0]
     while min(cur_c.shape[:2]) > 4:
         hh = (cur_c.shape[0] // 2) * 2
@@ -77,33 +118,138 @@ def _push_pull_inpaint(rgb: np.ndarray, mask: np.ndarray) -> np.ndarray:
         pyr_w.append(w2)
         cur_c, cur_w = c2, w2
 
-    # En kaba seviyede ortalama cilt rengini çıkar
     total_w = float(pyr_w[-1].sum())
-    if total_w > 1e-6:
-        global_color = pyr_c[-1].sum(axis=(0, 1)) / total_w
-    else:
-        global_color = np.array([196.0, 162.0, 142.0], dtype=np.float32)
-
+    global_color = (
+        pyr_c[-1].sum(axis=(0, 1)) / total_w
+        if total_w > 1e-6
+        else np.array([196.0, 162.0, 142.0], dtype=np.float32)
+    )
     coarse = np.where(
         pyr_w[-1][:, :, None] > 1e-6,
         pyr_c[-1] / np.maximum(pyr_w[-1][:, :, None], 1e-6),
         global_color[None, None, :],
     )
-
     for lvl in range(len(pyr_c) - 2, -1, -1):
         th, tw = pyr_c[lvl].shape[:2]
-        up_im = Image.fromarray(np.clip(coarse, 0, 255).astype(np.uint8)).resize(
-            (tw, th), resample=Image.Resampling.BILINEAR
+        up = np.asarray(
+            Image.fromarray(np.clip(coarse, 0, 255).astype(np.uint8)).resize(
+                (tw, th), resample=Image.Resampling.BILINEAR
+            ),
+            dtype=np.float32,
         )
-        up = np.asarray(up_im, dtype=np.float32)
         wl = pyr_w[lvl]
-        has = wl > 1e-6
-        obs = np.where(has[:, :, None], pyr_c[lvl] / np.maximum(wl[:, :, None], 1e-6), up)
-        # Yumuşak kenar geçişi
+        obs = np.where((wl > 1e-6)[:, :, None], pyr_c[lvl] / np.maximum(wl[:, :, None], 1e-6), up)
         alpha = np.clip(wl, 0.0, 1.0)[:, :, None]
         coarse = alpha * obs + (1.0 - alpha) * up
+    out = np.clip(coarse, 0.0, 255.0)
+    # Gözlenen texel'ler birebir korunur
+    out = np.where(mask[:, :, None], rgb.astype(np.float32), out)
+    return out.astype(np.uint8)
 
-    return np.clip(coarse, 0.0, 255.0).astype(np.uint8)
+
+# ----------------------------------------------------------------------------------------------
+# Mesh grafı üzerinde harmonik yayılım
+# ----------------------------------------------------------------------------------------------
+
+
+class _MeshGraph:
+    """5023-vertex FLAME kenar grafı (yönlü kenar listesi, bincount tabanlı hızlı ortalama)."""
+
+    def __init__(self, faces: np.ndarray, n_verts: int) -> None:
+        f = np.asarray(faces, dtype=np.int64)
+        e = np.concatenate([f[:, [0, 1]], f[:, [1, 2]], f[:, [2, 0]]], axis=0)
+        e = np.concatenate([e, e[:, ::-1]], axis=0)
+        e = np.unique(e, axis=0)
+        self.src = e[:, 0]
+        self.dst = e[:, 1]
+        self.n = int(n_verts)
+        self.deg = np.maximum(np.bincount(self.src, minlength=self.n).astype(np.float64), 1.0)
+
+    def neighbor_mean(self, x: np.ndarray, valid: Optional[np.ndarray] = None) -> Tuple[np.ndarray, np.ndarray]:
+        """Her vertex için (geçerli) komşu ortalaması ve geçerli komşu sayısı."""
+        if valid is None:
+            wts = np.ones(self.dst.shape[0], dtype=np.float64)
+        else:
+            wts = valid[self.dst].astype(np.float64)
+        cnt = np.bincount(self.src, weights=wts, minlength=self.n)
+        out = np.zeros((self.n, x.shape[1]), dtype=np.float64)
+        for c in range(x.shape[1]):
+            out[:, c] = np.bincount(self.src, weights=wts * x[self.dst, c], minlength=self.n)
+        out /= np.maximum(cnt, 1e-12)[:, None]
+        return out, cnt
+
+    def harmonic_fill(self, values: np.ndarray, known: np.ndarray, *, smooth_iters: int = 300) -> np.ndarray:
+        """Bilinen vertex değerlerini sabit tutup bilinmeyenleri harmonik olarak doldurur."""
+        x = np.asarray(values, dtype=np.float64).copy()
+        known = np.asarray(known, dtype=bool)
+        if not np.any(known):
+            return x
+        filled = known.copy()
+        # 1) Cephe yayılımı (BFS benzeri) ile hızlı başlangıç
+        for _ in range(self.n):
+            if filled.all():
+                break
+            avg, cnt = self.neighbor_mean(x, filled)
+            front = (~filled) & (cnt > 0)
+            if not np.any(front):
+                break
+            x[front] = avg[front]
+            filled |= front
+        if not filled.all():
+            # Hiç gözlem olmayan bağımsız bileşenler (örn. göz küresi) → bilinenlerin ortalaması
+            x[~filled] = x[known].mean(axis=0)
+        # 2) Jacobi harmonik yumuşatma (bilinenler sabit)
+        free = ~known
+        if np.any(free):
+            for _ in range(int(smooth_iters)):
+                avg, _ = self.neighbor_mean(x)
+                x[free] = avg[free]
+        return x
+
+    def smooth(self, x: np.ndarray, iters: int, lam: float = 0.5) -> np.ndarray:
+        y = np.asarray(x, dtype=np.float64).copy()
+        for _ in range(int(iters)):
+            avg, _ = self.neighbor_mean(y)
+            y = (1.0 - lam) * y + lam * avg
+        return y
+
+
+def _splat_to_vertices(
+    tri_vid: np.ndarray, bary: np.ndarray, values: np.ndarray, weights: np.ndarray, n_verts: int
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Texel değerlerini barisentrik ağırlıklarla vertex'lere toplar → (ortalama, toplam ağırlık)."""
+    acc = np.zeros((n_verts, values.shape[1]), dtype=np.float64)
+    wacc = np.zeros(n_verts, dtype=np.float64)
+    for k in range(3):
+        wk = bary[:, k] * weights
+        vid = tri_vid[:, k]
+        wacc += np.bincount(vid, weights=wk, minlength=n_verts)
+        for c in range(values.shape[1]):
+            acc[:, c] += np.bincount(vid, weights=wk * values[:, c], minlength=n_verts)
+    mean = acc / np.maximum(wacc, 1e-12)[:, None]
+    return mean, wacc
+
+
+def _interp_from_vertices(tri_vid: np.ndarray, bary: np.ndarray, vvals: np.ndarray) -> np.ndarray:
+    return (
+        bary[:, 0:1] * vvals[tri_vid[:, 0]]
+        + bary[:, 1:2] * vvals[tri_vid[:, 1]]
+        + bary[:, 2:3] * vvals[tri_vid[:, 2]]
+    )
+
+
+# ----------------------------------------------------------------------------------------------
+# Ana pişirme
+# ----------------------------------------------------------------------------------------------
+
+_KIND_BOOST = {
+    "front": 5.0,
+    "right45": 3.0,
+    "left45": 3.0,
+    "right90": 2.2,
+    "left90": 2.2,
+    "video": 0.18,
+}
 
 
 def bake_multiview_texture(
@@ -119,49 +265,35 @@ def bake_multiview_texture(
     depth_margin_m: float = 0.004,
     depth_downsample: int = 1,
     angle_power: float = 6.0,
+    neck_soft_y: float = -0.115,
+    neck_drop_y: float = -0.150,
+    gutter_px: int = 12,
+    feather_px: int = 20,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Çoklu fotoğraflardan keskin, dikişsiz 2D UV doku (`(tex_size, tex_size, 3) uint8`) üretir.
 
-    Kalite ayarları (A2 = 4/4):
-    - Keskin fotoğraf önceliği (fotoğraflar videodan çok daha yüksek doku ağırlığı alır; video
-      kareleri geometride aktif kullanılırken göz/dudak dokusunda hayalet bulanıklık yapmaz).
-    - `ndotv^6` (winner-takes-most): her texel en dik bakan net fotoğraftan gelir.
-    - Tam çözünürlüklü derinlik tamponu (`depth_downsample=1`, `depth_margin_m=4 mm`):
-      göz kapağı ve burun kanadı sınırlarında sızıntı olmaz.
+    Döner: `(texture_rgb, observed_mask)`.
     """
-    face_buf, bary_buf = build_or_load_uv_atlas_cache(
-        vt, ft, tex_size=tex_size, cache_path=atlas_cache_path
-    )
+    face_buf, bary_buf = build_or_load_uv_atlas_cache(vt, ft, tex_size=tex_size, cache_path=atlas_cache_path)
     valid_uv = face_buf >= 0
     f_idx = face_buf[valid_uv]
-    b = bary_buf[valid_uv]  # (N_tex, 3)
+    b = bary_buf[valid_uv].astype(np.float64)  # (N, 3)
 
     v64 = np.asarray(verts, dtype=np.float64)
     f64 = np.asarray(faces, dtype=np.int64)
+    n_verts = v64.shape[0]
     vn = compute_vertex_normals(v64, f64).astype(np.float64)
+    graph = _MeshGraph(f64, n_verts)
 
-    # Her geçerli texel'in 3D dünya konumu ve birim normali
-    tri_v = v64[f64[f_idx]]  # (N_tex, 3, 3)
-    tex_pos = np.einsum("ni,nij->nj", b, tri_v)
-    tri_n = vn[f64[f_idx]]
-    tex_nrm = np.einsum("ni,nij->nj", b, tri_n)
+    tri_vid = f64[f_idx]  # (N, 3)
+    tex_pos = np.einsum("ni,nij->nj", b, v64[tri_vid])
+    tex_nrm = np.einsum("ni,nij->nj", b, vn[tri_vid])
     tex_nrm /= np.maximum(np.linalg.norm(tex_nrm, axis=1, keepdims=True), 1e-12)
-
     n_tex = tex_pos.shape[0]
     in_root = Path(inputs_dir)
 
-    # Yüksek kaliteli fotoğraflara güçlü öncelik (video kareleri yalnız eksik açıları doldurur)
-    kind_boost = {
-        "front": 5.0,
-        "right45": 3.0,
-        "left45": 3.0,
-        "right90": 2.2,
-        "left90": 2.2,
-        "video": 0.18,
-    }
-
-    per_view_samples: List[Tuple[np.ndarray, np.ndarray, str]] = []  # (colors, weights, kind)
-
+    # ------------------------------------------------------------------ 1. Görüş başına örnekleme
+    views: List[Dict[str, Any]] = []
     for cam in cameras:
         img_path = in_root / str(cam["image"])
         if not img_path.is_file():
@@ -169,19 +301,16 @@ def bake_multiview_texture(
         with Image.open(img_path) as im:
             rgb = np.asarray(im.convert("RGB"), dtype=np.float32)
         h, w = rgb.shape[:2]
-
         K = np.asarray(cam["K"], dtype=np.float64)
         R = np.asarray(cam["R"], dtype=np.float64)
         t = np.asarray(cam["t"], dtype=np.float64).reshape(3)
         kind = str(cam.get("kind", "video"))
 
-        # Kamera merkezi (dünya uzayında)
         cam_center = -R.T @ t
         view_dir = cam_center[None, :] - tex_pos
         view_dir /= np.maximum(np.linalg.norm(view_dir, axis=1, keepdims=True), 1e-12)
         ndotv = np.sum(tex_nrm * view_dir, axis=1)
 
-        # 3D -> 2D izdüşüm
         p_cam = tex_pos @ R.T + t[None, :]
         z = p_cam[:, 2]
         safe_z = np.where(z > 1e-6, z, 1e-6)
@@ -189,96 +318,152 @@ def bake_multiview_texture(
         u, v_coord = uv[:, 0], uv[:, 1]
 
         in_bounds = (
-            (z > 0.05)
-            & (ndotv > 0.18)
-            & (u >= 2.0)
-            & (u < w - 2.0)
-            & (v_coord >= 2.0)
-            & (v_coord < h - 2.0)
+            (z > 0.05) & (ndotv > 0.15)
+            & (u >= 2.0) & (u < w - 2.0) & (v_coord >= 2.0) & (v_coord < h - 2.0)
         )
         if not np.any(in_bounds):
             continue
 
-        # Büyük fotoğraflarda (2048 px) en fazla ~1024 px derinlik tamponu hem keskin hem hızlı
         eff_down = max(int(depth_downsample), int(round(max(w, h) / 1024.0)))
-        z_buf, z_scale = rasterize_camera_depth(
-            v64, f64, K, R, t, w, h, downsample=eff_down
-        )
+        z_buf, z_scale = rasterize_camera_depth(v64, f64, K, R, t, w, h, downsample=eff_down)
+        # Siluet/oklüzyon kenarı: komşulukta çok daha yakın bir yüzey varsa güvenilmez
+        z_buf_f = np.where(np.isfinite(z_buf), z_buf, 1e9)
+        z_min = _min_filter_2d(z_buf_f, 2)
         dh, dw = z_buf.shape
-        zu = np.clip(np.round(u[in_bounds] * z_scale).astype(np.int32), 0, dw - 1)
-        zv = np.clip(np.round(v_coord[in_bounds] * z_scale).astype(np.int32), 0, dh - 1)
-        z_vis = z_buf[zv, zu]
-        visible_sub = z[in_bounds] <= (z_vis + depth_margin_m)
-
-        vis_idx = np.nonzero(in_bounds)[0][visible_sub]
+        ib = np.nonzero(in_bounds)[0]
+        zu = np.clip(np.round(u[ib] * z_scale).astype(np.int32), 0, dw - 1)
+        zv = np.clip(np.round(v_coord[ib] * z_scale).astype(np.int32), 0, dh - 1)
+        zi = z[ib]
+        vis = (zi <= z_buf_f[zv, zu] + depth_margin_m) & (zi <= z_min[zv, zu] + 2.5 * depth_margin_m)
+        vis_idx = ib[vis]
         if vis_idx.size == 0:
             continue
 
-        colors = np.zeros((n_tex, 3), dtype=np.float32)
-        weights = np.zeros(n_tex, dtype=np.float32)
-
-        sampled = _bilinear_sample(rgb, u[vis_idx], v_coord[vis_idx])
-        # Görüntü kenarına yaklaştıkça yumuşak azaltma
+        sampled = _bilinear_sample(rgb, u[vis_idx], v_coord[vis_idx]).astype(np.float32)
         margin_x = np.minimum(u[vis_idx], (w - 1.0) - u[vis_idx]) / max(1.0, 0.08 * w)
         margin_y = np.minimum(v_coord[vis_idx], (h - 1.0) - v_coord[vis_idx]) / max(1.0, 0.08 * h)
         border_w = np.clip(np.minimum(margin_x, margin_y), 0.0, 1.0)
+        # Yumuşak açı tabanı: 0.15..0.35 arası grazing bölgede ağırlık sıfıra iner (kenar halesi yok)
+        nd = np.clip(ndotv[vis_idx], 0.0, 1.0)
+        ang_w = np.power(nd, float(angle_power)) * _smoothstep(0.15, 0.35, nd)
+        w_view = (ang_w * border_w * _KIND_BOOST.get(kind, 1.0)).astype(np.float64)
 
-        ang_w = np.power(np.clip(ndotv[vis_idx], 0.0, 1.0), float(angle_power))
-        w_view = (ang_w * border_w * kind_boost.get(kind, 1.0)).astype(np.float32)
+        views.append({"idx": vis_idx, "col": sampled, "w": w_view, "kind": kind})
 
-        colors[vis_idx] = sampled
-        weights[vis_idx] = w_view
-        per_view_samples.append((colors, weights, kind))
-
-    if not per_view_samples:
+    if not views:
         raise RuntimeError("Hiçbir kamera görünümünden geçerli UV dokusu örneklenemedi!")
 
-    # Ön kameraya göre kanal bazlı hafif pozlama/renk dengeleme (dikiş azaltma)
-    ref_idx = next((i for i, (_, _, k) in enumerate(per_view_samples) if k == "front"), 0)
-    ref_c, ref_w, _ = per_view_samples[ref_idx]
-
-    # En yüksek ağırlıklı görüşleri öne çıkar (zayıf/yan açılar göz ve burunda bulanıklık yapmasın)
-    max_w_per_tex = np.zeros(n_tex, dtype=np.float32)
-    for _, w_v, _ in per_view_samples:
-        max_w_per_tex = np.maximum(max_w_per_tex, w_v)
-
-    accum_c = np.zeros((n_tex, 3), dtype=np.float64)
-    accum_w = np.zeros((n_tex, 1), dtype=np.float64)
-
-    for i, (c, w_v, _) in enumerate(per_view_samples):
-        c_adj = c
-        if i != ref_idx:
-            overlap = (w_v > 0.10) & (ref_w > 0.10)
-            if int(overlap.sum()) > 200:
-                ref_mean = ref_c[overlap].mean(axis=0)
-                cur_mean = np.maximum(c[overlap].mean(axis=0), 1.0)
-                gain = np.clip(ref_mean / cur_mean, 0.82, 1.22).astype(np.float32)
-                c_adj = np.clip(c * gain[None, :], 0.0, 255.0)
-        # Yalnız en iyi görüşün %25'i üstündeki katkıları harmanla (göz/dudak hayaletini yok eder)
-        w_clean = np.where(w_v >= 0.25 * max_w_per_tex, w_v, 0.0)
-        accum_c += c_adj.astype(np.float64) * w_clean[:, None].astype(np.float64)
-        accum_w += w_clean[:, None].astype(np.float64)
-
-    has_color = accum_w[:, 0] > 1e-6
-    tex_rgb = np.zeros((tex_size, tex_size, 3), dtype=np.uint8)
-    cov_mask = np.zeros((tex_size, tex_size), dtype=bool)
-
-    out_vals = np.zeros((n_tex, 3), dtype=np.uint8)
-    out_vals[has_color] = np.clip(
-        accum_c[has_color] / accum_w[has_color], 0.0, 255.0
-    ).astype(np.uint8)
-    tex_rgb[valid_uv] = out_vals
-    cov_mask[valid_uv] = has_color
-
-    # Görülemeyen arka/kenar bölgeleri dikişsiz doldur
-    filled = _push_pull_inpaint(tex_rgb, cov_mask)
-
-    # Gözlenen yüz dokusunda hafif netlik artırma (yalnız fotoğraf pikselleri)
-    from PIL import ImageFilter
-
-    sharp_im = Image.fromarray(filled).filter(
-        ImageFilter.UnsharpMask(radius=1.2, percent=45, threshold=2)
+    # ------------------------------------------------------------------ 2. Yaka / giysi bastırma
+    y_tex = tex_pos[:, 1]
+    ref_view = next((vw for vw in views if vw["kind"] == "front"), max(views, key=lambda q: q["w"].sum()))
+    ri = ref_view["idx"]
+    cheek = (
+        (y_tex[ri] > -0.06) & (y_tex[ri] < 0.0) & (np.abs(tex_pos[ri, 0]) > 0.025)
+        & (np.abs(tex_pos[ri, 0]) < 0.06) & (ref_view["w"] > 0.05 * ref_view["w"].max())
     )
-    sharp_arr = np.asarray(sharp_im, dtype=np.uint8)
-    result = np.where(cov_mask[:, :, None], sharp_arr, filled)
-    return result, cov_mask
+    skin_ref = (
+        np.median(ref_view["col"][cheek], axis=0) if int(cheek.sum()) > 50 else np.array([190.0, 150.0, 128.0])
+    )
+    skin_lum = float(skin_ref.mean())
+    skin_chroma = float((skin_ref[0] - skin_ref[2]) / max(skin_lum, 1.0))
+
+    for vw in views:
+        yy = y_tex[vw["idx"]]
+        low = yy < neck_soft_y
+        if not np.any(low):
+            continue
+        c = vw["col"][low].astype(np.float64)
+        lum = c.mean(axis=1)
+        chroma = (c[:, 0] - c[:, 2]) / np.maximum(lum, 1.0)
+        dl = np.abs(lum - skin_lum) / max(skin_lum, 1.0)
+        dc = np.maximum(0.0, skin_chroma - chroma)  # giysi (beyaz/gri/lacivert) cilt kadar kırmızımsı değil
+        skin_like = np.exp(-((dl / 0.35) ** 2)) * np.exp(-((dc / 0.12) ** 2))
+        drop = yy[low] < neck_drop_y
+        factor = skin_like
+        factor[drop] = 0.0
+        w_low = vw["w"][low] * factor
+        vw["w"] = vw["w"].copy()
+        vw["w"][low] = w_low
+
+    # ------------------------------------------------------------------ 3. Yumuşak rampa ağırlıkları
+    max_w = np.zeros(n_tex, dtype=np.float64)
+    for vw in views:  # idx bir görüş içinde benzersiz
+        max_w[vw["idx"]] = np.maximum(max_w[vw["idx"]], vw["w"])
+    for vw in views:
+        rel = vw["w"] / np.maximum(max_w[vw["idx"]], 1e-12)
+        vw["w_clean"] = vw["w"] * _smoothstep(0.12, 0.45, rel)
+
+    # ------------------------------------------------------------------ 4. Görüşler arası kazanç alanı
+    # Öncelik sırası: ön → 45° → 90° → video. Her görüş, şimdiye kadar birleştirilmiş kompozite
+    # mesh üzerinde düşük frekanslı (vertex çözünürlüğünde, yumuşatılmış) kanal kazancıyla eşlenir.
+    order = sorted(range(len(views)), key=lambda i: -_KIND_BOOST.get(views[i]["kind"], 1.0))
+    comp_acc = np.zeros((n_verts, 3), dtype=np.float64)
+    comp_w = np.zeros(n_verts, dtype=np.float64)
+    for rank, i in enumerate(order):
+        vw = views[i]
+        tv = tri_vid[vw["idx"]]
+        bb = b[vw["idx"]]
+        v_mean, v_w = _splat_to_vertices(tv, bb, vw["col"].astype(np.float64), vw["w"], n_verts)
+        if rank > 0 and comp_w.max() > 0:
+            comp_mean = comp_acc / np.maximum(comp_w, 1e-12)[:, None]
+            ov = (v_w > 0.03 * v_w.max()) & (comp_w > 0.03 * comp_w.max())
+            if int(ov.sum()) >= 30:
+                ratio = np.ones((n_verts, 3), dtype=np.float64)
+                ratio[ov] = np.clip(comp_mean[ov] / np.maximum(v_mean[ov], 1.0), 0.6, 1.6)
+                # log-uzayında yay + yumuşat (düşük frekans kazanç alanı)
+                lg = np.log(ratio)
+                lg = graph.harmonic_fill(lg, ov, smooth_iters=80)
+                lg = graph.smooth(lg, iters=25)
+                # Genel kazancı ve uç değerleri sınırla
+                lg = np.clip(lg, np.log(0.72), np.log(1.38))
+                gain_tex = np.exp(_interp_from_vertices(tv, bb, lg)).astype(np.float32)
+                vw["col"] = np.clip(vw["col"] * gain_tex, 0.0, 255.0)
+                v_mean, v_w = _splat_to_vertices(tv, bb, vw["col"].astype(np.float64), vw["w"], n_verts)
+        comp_acc += v_mean * v_w[:, None]
+        comp_w += v_w
+
+    # ------------------------------------------------------------------ 5. Kompozit
+    accum_c = np.zeros((n_tex, 3), dtype=np.float64)
+    accum_w = np.zeros(n_tex, dtype=np.float64)
+    for vw in views:
+        wc = vw["w_clean"]
+        ii = vw["idx"]
+        accum_w[ii] += wc
+        for c in range(3):
+            accum_c[ii, c] += vw["col"][:, c].astype(np.float64) * wc
+    has_color = accum_w > 1e-6
+    obs_vals = np.zeros((n_tex, 3), dtype=np.float64)
+    obs_vals[has_color] = accum_c[has_color] / accum_w[has_color, None]
+
+    # ------------------------------------------------------------------ 6. 3D harmonik dolgu
+    vcol, vw_obs = _splat_to_vertices(tri_vid, b, obs_vals, has_color.astype(np.float64), n_verts)
+    # Vertex çevresindeki texel'lerin çoğu gözlenmişse "bilinen" say
+    _, v_tot = _splat_to_vertices(tri_vid, b, obs_vals, np.ones(n_tex), n_verts)
+    v_known = vw_obs > 0.6 * np.maximum(v_tot, 1e-12)
+    vcol_filled = graph.harmonic_fill(vcol, v_known, smooth_iters=400)
+    diffused = _interp_from_vertices(tri_vid, b, vcol_filled)
+
+    # Gözlenen ↔ doldurulan sınırında UV uzayında yumuşak tüy (feather)
+    cov_img = np.zeros((tex_size, tex_size), dtype=np.float32)
+    cov_img[valid_uv] = has_color.astype(np.float32)
+    blurred = _box_blur(_box_blur(cov_img, max(1, feather_px // 2)), max(1, feather_px // 2))
+    alpha = _smoothstep(0.55, 0.98, blurred[valid_uv]) * has_color
+    final_vals = alpha[:, None] * obs_vals + (1.0 - alpha[:, None]) * diffused
+
+    tex = np.zeros((tex_size, tex_size, 3), dtype=np.uint8)
+    tex[valid_uv] = np.clip(final_vals, 0.0, 255.0).astype(np.uint8)
+
+    # ------------------------------------------------------------------ 7. Netlik + gutter
+    sharp = np.asarray(
+        Image.fromarray(tex).filter(ImageFilter.UnsharpMask(radius=1.2, percent=45, threshold=2)), dtype=np.uint8
+    )
+    obs_img = np.zeros((tex_size, tex_size), dtype=bool)
+    obs_img[valid_uv] = alpha > 0.5
+    tex = np.where(obs_img[:, :, None], sharp, tex)
+    # UV adaları dışını kenar renkleriyle doldur (mipmap/bilinear siyah sızıntısı yok)
+    if gutter_px > 0:
+        tex = _push_pull_inpaint(tex, valid_uv)
+
+    cov_mask = np.zeros((tex_size, tex_size), dtype=bool)
+    cov_mask[valid_uv] = has_color
+    return tex, cov_mask

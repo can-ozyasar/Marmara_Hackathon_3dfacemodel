@@ -49,7 +49,7 @@ CONFIG: Dict[str, Any] = {
     "out_root": str(REPO_ROOT / "out"),
     "face_landmarker": None,
     "core_dir_override": None,
-    "tex_size": 1024,
+    "tex_size": 2048,
 }
 
 JOBS: Dict[str, Dict[str, Any]] = {}
