@@ -115,6 +115,7 @@ create_base_env() {
     python=3.9 \
     cuda-nvcc cuda-cudart-dev libcublas-dev libcusparse-dev libcusolver-dev libcurand-dev cuda-cccl \
     gcc_linux-64 gxx_linux-64 ninja cmake git ffmpeg
+  micromamba clean -a -y || true
 }
 
 install_bp_stack() {
