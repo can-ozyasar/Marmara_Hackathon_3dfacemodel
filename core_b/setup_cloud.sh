@@ -106,15 +106,16 @@ restore_env_archive() {
 
 create_base_env() {
   if [[ -x "${ENV_PREFIX}/bin/python" ]]; then
-    echo "[2/7] Mevcut ortam kullanılıyor: ${ENV_PREFIX}"
+    echo "[2/7] Mevcut ortam kullanılıyor: ${ENV_PREFIX} (GCC 11 doğrulaması yapılıyor...)"
+    micromamba install -y -p "$ENV_PREFIX" -c conda-forge "gcc_linux-64=11.*" "gxx_linux-64=11.*" || true
     return
   fi
-  echo "[2/7] Python 3.9 + CUDA 11.8 araç zinciri kuruluyor..."
+  echo "[2/7] Python 3.9 + CUDA 11.8 + GCC 11 araç zinciri kuruluyor..."
   micromamba create -y -p "$ENV_PREFIX" \
     -c nvidia/label/cuda-11.8.0 -c conda-forge \
     python=3.9 \
     cuda-nvcc cuda-cudart-dev libcublas-dev libcusparse-dev libcusolver-dev libcurand-dev cuda-cccl \
-    gcc_linux-64 gxx_linux-64 ninja cmake git ffmpeg
+    "gcc_linux-64=11.*" "gxx_linux-64=11.*" ninja cmake git ffmpeg
   micromamba clean -a -y || true
 }
 
@@ -122,6 +123,13 @@ install_bp_stack() {
   echo "[3/7] PyTorch (cu118), PyTorch3D ve nvdiffrast kuruluyor..."
   export CUDA_HOME="${ENV_PREFIX}"
   export PATH="${ENV_PREFIX}/bin:${PATH}"
+
+  # CUDA 11.8 nvcc yalnız GCC <= 11 destekler; conda GCC 11 derleyicisini sabitle
+  if [[ -x "${ENV_PREFIX}/bin/x86_64-conda-linux-gnu-gcc" ]]; then
+    export CC="${ENV_PREFIX}/bin/x86_64-conda-linux-gnu-gcc"
+    export CXX="${ENV_PREFIX}/bin/x86_64-conda-linux-gnu-g++"
+    export NVCC_PREPEND_FLAGS="-ccbin ${CXX}"
+  fi
 
   # PyTorch zaten kuruluysa atla
   if ! micromamba run -p "$ENV_PREFIX" python -c "import torch; assert '11.8' in (torch.version.cuda or '')" >/dev/null 2>&1; then
@@ -134,8 +142,15 @@ install_bp_stack() {
     fvcore iopath cython wheel setuptools packaging
 
   if ! micromamba run -p "$ENV_PREFIX" python -c "import pytorch3d" >/dev/null 2>&1; then
-    micromamba run -p "$ENV_PREFIX" pip install --no-build-isolation --no-cache-dir \
-      "git+https://github.com/facebookresearch/pytorch3d.git@stable"
+    local pyt_ver
+    pyt_ver="$(micromamba run -p "$ENV_PREFIX" python -c "import sys,torch; print(f'py3{sys.version_info.minor}_cu{torch.version.cuda.replace(\".\",\"\")}_pyt{torch.__version__.split(\"+\")[0].replace(\".\",\"\")}')")"
+    echo "[PyTorch3D] Önceden derlenmiş wheel deneniyor (${pyt_ver})..."
+    if ! micromamba run -p "$ENV_PREFIX" pip install --no-index --no-cache-dir pytorch3d \
+      -f "https://dl.fbaipublicfiles.com/pytorch3d/packaging/wheels/${pyt_ver}/download.html"; then
+      echo "[PyTorch3D] Hazır wheel bulunamadı; GCC 11 + CUDA 11.8 ile kaynaktan derleniyor..."
+      micromamba run -p "$ENV_PREFIX" pip install --no-build-isolation --no-cache-dir \
+        "git+https://github.com/facebookresearch/pytorch3d.git@stable"
+    fi
   fi
 
   if ! micromamba run -p "$ENV_PREFIX" python -c "import nvdiffrast.torch" >/dev/null 2>&1; then
