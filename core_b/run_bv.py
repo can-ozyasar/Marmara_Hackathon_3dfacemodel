@@ -40,7 +40,7 @@ from core_b.complete_head import (
 from core_b.contract import InputView, load_inputs_manifest, save_core_outputs
 from product.flame_io import FlameModel
 
-PATCH_MARKER = "# [PLAN_B_PATCHED_V2]"
+PATCH_MARKER = "# [PLAN_B_PATCHED_V3]"
 
 
 def apply_vggtface_patches(vggtface_dir: Path | str) -> List[str]:
@@ -85,25 +85,38 @@ def apply_vggtface_patches(vggtface_dir: Path | str) -> List[str]:
             )
             new_src = new_src.replace(knn_line, knn_guard, 1)
 
-        if "# [PLAN_B_PATCHED" not in new_src:
-            # 2b. Sessiz hata yutma engeli: except Exception as e: print(e) -> raise
-            new_src = re.sub(
-                r"(except\s+Exception\s+as\s+(\w+)\s*:\s*\n([ \t]+)print\([^\n]+\))",
-                r"\1\n\3raise  " + PATCH_MARKER,
-                new_src,
-            )
-            # 2c. o3d.io.write_triangle_mesh(largesteps_mesh_path, ...) hemen arkasına
-            #     kameralar + ağız silinmeden önceki tam v_largesteps + şablonu kaydet
+        # 2b/2c: Eski yamayı (varsa) taze V3 kamera-isim eşlemeli yama ile güncelle
+        if PATCH_MARKER not in new_src:
+            # Sessiz hata yutma engeli
+            if "raise  # [PLAN_B_PATCHED" not in new_src:
+                new_src = re.sub(
+                    r"(except\s+Exception\s+as\s+(\w+)\s*:\s*\n([ \t]+)print\([^\n]+\))",
+                    r"\1\n\3raise  " + PATCH_MARKER,
+                    new_src,
+                )
+            # Eski hook bloğunu temizleyip V3 hook'u ekle
             target_line = "o3d.io.write_triangle_mesh(largesteps_mesh_path, final_mesh_largesteps)"
             if target_line in new_src:
+                # Eğer daha önce V1/V2 hook eklendiyse onu kes
+                new_src = re.sub(
+                    r"\n                # \[PLAN_B_PATCHED[^\n]*\n                _pb_ext,[\s\S]*?template_faces=np\.asarray\(template_faces, dtype=np\.int32\),\n                \)",
+                    "",
+                    new_src,
+                )
                 hook = (
                     target_line
                     + f"\n                {PATCH_MARKER}\n"
                     + "                _pb_ext, _pb_int = extract_extri_intri_from_reconstruction(reconstruction)\n"
+                    + "                _pb_ids = sorted(reconstruction.images)\n"
+                    + "                _pb_names = [str(reconstruction.images[_iid].name) for _iid in _pb_ids]\n"
                     + "                np.savez(\n"
                     + "                    os.path.join(BASE_PATH, 'plan_b_bv_outputs.npz'),\n"
                     + "                    extrinsics=_pb_ext,\n"
                     + "                    intrinsics=_pb_int,\n"
+                    + "                    ba_image_ids=np.asarray(_pb_ids, dtype=np.int64),\n"
+                    + "                    ba_image_names=np.asarray(_pb_names, dtype=object),\n"
+                    + "                    vggt_extrinsics=np.asarray(extrinsic, dtype=np.float64),\n"
+                    + "                    vggt_intrinsics=np.asarray(intrinsic, dtype=np.float64),\n"
                     + "                    v_largesteps=np.asarray(v_largesteps, dtype=np.float64),\n"
                     + "                    template_vertices=np.asarray(template_vertices, dtype=np.float64),\n"
                     + "                    template_faces=np.asarray(template_faces, dtype=np.int32),\n"
@@ -261,6 +274,10 @@ def run_bv_pipeline(
         timings["infer"] = time.perf_counter() - t0
 
         bv_out_npz = pre_dir / "plan_b_bv_outputs.npz"
+        ba_names: List[str] = []
+        ba_ids: Optional[np.ndarray] = None
+        vggt_exts: Optional[np.ndarray] = None
+        vggt_ints: Optional[np.ndarray] = None
         if bv_out_npz.is_file():
             bv_data = np.load(bv_out_npz, allow_pickle=True)
             src_verts = np.asarray(bv_data["v_largesteps"], dtype=np.float64)
@@ -268,6 +285,13 @@ def run_bv_pipeline(
             src_faces = np.asarray(bv_data["template_faces"], dtype=np.int64)
             exts = np.asarray(bv_data["extrinsics"], dtype=np.float64)
             ints = np.asarray(bv_data["intrinsics"], dtype=np.float64)
+            if "ba_image_names" in bv_data:
+                ba_names = [str(x) for x in bv_data["ba_image_names"].tolist()]
+            if "ba_image_ids" in bv_data:
+                ba_ids = np.asarray(bv_data["ba_image_ids"], dtype=np.int64)
+            if "vggt_extrinsics" in bv_data and "vggt_intrinsics" in bv_data:
+                vggt_exts = np.asarray(bv_data["vggt_extrinsics"], dtype=np.float64)
+                vggt_ints = np.asarray(bv_data["vggt_intrinsics"], dtype=np.float64)
         else:
             result_ply = pre_dir / "result.ply"
             if not result_ply.is_file():
@@ -311,14 +335,36 @@ def run_bv_pipeline(
         )
         timings["complete_head"] = time.perf_counter() - t0
 
-        # Kameralar: TopBA extrinsics/intrinsics varsa 2 adımlı kesin dönüşüm, yoksa PnP yedeği
+        # Kameralar: TopBA sonrası düşen görüşlerde kayma olmaması için kesin isim/indeks eşlemesi!
         t0 = time.perf_counter()
         cameras: List[Dict[str, Any]] = []
         if exts is not None and ints is not None:
-            for i, view in enumerate(views[: min(len(views), len(exts))]):
-                K_orig = uncrop_intrinsics(ints[i], boxes[view.image], target_size=518)
+            ba_by_stem: Dict[str, Tuple[np.ndarray, np.ndarray]] = {}
+            ba_by_idx: Dict[int, Tuple[np.ndarray, np.ndarray]] = {}
+            for k in range(len(exts)):
+                if k < len(ba_names):
+                    nm = Path(ba_names[k]).stem
+                    ba_by_stem[nm] = (exts[k], ints[k])
+                    # pycolmap `image_0`, `0`, `00_on.png` gibi adlar kullanabilir
+                    m_num = re.search(r"(\d+)$", nm)
+                    if m_num and nm.startswith("image"):
+                        ba_by_idx[int(m_num.group(1))] = (exts[k], ints[k])
+                if ba_ids is not None and k < len(ba_ids):
+                    # 1-tabanlı pycolmap image_id eşlemesi
+                    ba_by_idx.setdefault(int(ba_ids[k]) - 1, (exts[k], ints[k]))
+
+            for i, view in enumerate(views):
+                stem = Path(view.image).stem
+                pair = ba_by_stem.get(stem) or ba_by_idx.get(i)
+                if pair is None and vggt_exts is not None and vggt_ints is not None and i < len(vggt_exts):
+                    # BA'da elenen görüş (ör. aşırı profil) için VGGT ham kamerasını kullan
+                    pair = (vggt_exts[i], vggt_ints[i])
+                if pair is None:
+                    continue
+                ext_i, int_i = pair
+                K_orig = uncrop_intrinsics(int_i, boxes[view.image], target_size=518)
                 R_new, t_new = transform_camera_similarity(
-                    exts[i][:3, :3], exts[i][:3, 3], completed.sigma, completed.Q, completed.T
+                    ext_i[:3, :3], ext_i[:3, 3], completed.sigma, completed.Q, completed.T
                 )
                 cameras.append(
                     {

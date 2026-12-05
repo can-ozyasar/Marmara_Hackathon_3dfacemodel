@@ -257,7 +257,7 @@ install_bv_stack() {
   fi
 
   micromamba run -p "$ENV_PREFIX" pip install --no-cache-dir \
-    pycolmap largesteps open3d scikit-learn pandas trimesh matplotlib tqdm huggingface_hub \
+    "pycolmap==3.10.0" largesteps open3d scikit-learn pandas trimesh matplotlib tqdm huggingface_hub \
     "numpy<2"
 
   # Python 3.9 uyumu: facer içinde PEP 604 (`Tensor | None`) kullanan dosyalara future annotations ekle
