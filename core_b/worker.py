@@ -26,6 +26,8 @@ STATE: Dict[str, Any] = {
     "flame_dir": "assets/flame",
     "face_landmarker": None,
     "ready": False,
+    "preloaded": False,
+    "bv_engine": None,
     "gpu": "unknown",
 }
 
@@ -43,6 +45,7 @@ def health() -> Dict[str, Any]:
     return {
         "ok": True,
         "ready": STATE["ready"],
+        "preloaded": STATE["preloaded"],
         "default_mode": STATE["default_mode"],
         "gpu": STATE["gpu"],
     }
@@ -61,13 +64,32 @@ def reconstruct(req: ReconstructRequest) -> Dict[str, Any]:
     try:
         if mode == "b-v":
             try:
-                run_bv_pipeline(
-                    inputs_dir=req.inputs_dir,
-                    core_dir=req.core_dir,
-                    flame_dir=STATE["flame_dir"],
-                    timeout_s=min(req.timeout_s, 300.0),
-                    face_landmarker_model=STATE["face_landmarker"],
-                )
+                engine = STATE.get("bv_engine")
+                if engine is not None and engine.loaded:
+                    try:
+                        engine.reconstruct(
+                            inputs_dir=req.inputs_dir,
+                            core_dir=req.core_dir,
+                            max_views=12,
+                            n_iters_topba=2,
+                        )
+                    except Exception:
+                        # Kalıcı motorda beklenmedik bir durum olursa alt süreç B-V'ye geç
+                        run_bv_pipeline(
+                            inputs_dir=req.inputs_dir,
+                            core_dir=req.core_dir,
+                            flame_dir=STATE["flame_dir"],
+                            timeout_s=min(req.timeout_s, 300.0),
+                            face_landmarker_model=STATE["face_landmarker"],
+                        )
+                else:
+                    run_bv_pipeline(
+                        inputs_dir=req.inputs_dir,
+                        core_dir=req.core_dir,
+                        flame_dir=STATE["flame_dir"],
+                        timeout_s=min(req.timeout_s, 300.0),
+                        face_landmarker_model=STATE["face_landmarker"],
+                    )
             except Exception as bv_err:
                 if not req.fallback_to_bp:
                     raise
@@ -119,6 +141,7 @@ def main() -> None:
     parser.add_argument("--mode", choices=["b-p", "b-v"], default="b-p")
     parser.add_argument("--flame-dir", default="assets/flame")
     parser.add_argument("--face-landmarker", default=None)
+    parser.add_argument("--preload", action="store_true", help="B-V modellerini başlangıçta GPU belleğine yükle")
     args = parser.parse_args()
 
     STATE["default_mode"] = args.mode
@@ -134,6 +157,21 @@ def main() -> None:
             STATE["gpu"] = "cpu"
     except Exception:
         STATE["gpu"] = "no-torch"
+
+    if args.preload and args.mode == "b-v":
+        try:
+            from core_b.bv_persistent import PersistentBVEngine
+
+            eng = PersistentBVEngine(
+                flame_dir=args.flame_dir,
+                face_landmarker_model=args.face_landmarker,
+            )
+            eng.load()
+            STATE["bv_engine"] = eng
+            STATE["preloaded"] = True
+        except Exception as exc:
+            print(f"[Worker UYARI] Kalıcı B-V ön yükleme başarısız, alt süreç moduna düşüldü: {exc}")
+            STATE["preloaded"] = False
 
     STATE["ready"] = True
     uvicorn.run(app, host=args.host, port=args.port, log_level="info")

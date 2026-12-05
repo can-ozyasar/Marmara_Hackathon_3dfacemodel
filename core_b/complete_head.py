@@ -432,7 +432,7 @@ def complete_head_from_face_mesh(
             reg_lambda=reg_lambda,
         )
 
-    # 4. Jeodezik smoothstep ile dikişsiz yüz harmanlama + burun deliği koruması
+    # 4. Jeodezik smoothstep ile dikişsiz yüz harmanlama + göz küresi ve burun deliği koruması
     w = compute_face_blend_weights(
         flame_model,
         mapping.flame_vertex_indices,
@@ -440,13 +440,42 @@ def complete_head_from_face_mesh(
         nostril_vertex_indices=nostril_vertex_indices,
     )
 
+    # Göz küreleri (left_eyeball / right_eyeball) FLAME'in iç küresel geometrisinde kalmalı;
+    # yüz cildi haritasıyla çekilirse göz içi pütürlenir veya göz pınarı kıvrılır.
+    for eye_key in ("left_eyeball", "right_eyeball"):
+        if eye_key in flame_model.masks:
+            w[flame_model.masks[eye_key]] = 0.0
+
     completed = flame_fitted.astype(np.float64).copy()
     idx = mapping.flame_vertex_indices
     wm = w[idx, None].astype(np.float64)
     completed[idx] = wm * aligned_targets + (1.0 - wm) * completed[idx]
 
-    # Kabul metriği: iç yüz bölgesinde (w > 0.99) VGGTFace yüzeyine ortalama uzaklık (< 0.5 mm olmalı)
-    interior = w[idx] > 0.99
+    # Sınır geçiş bandında (0 < w < 0.95) ve göz kapağı kenarında 1 mikro-Laplacian yumuşatma
+    # (burun maskesi w≈1 olduğu için burun keskinliğine dokunulmaz!)
+    graph = build_edge_graph(flame_model.v_template, flame_model.faces)
+    nose_set = set(int(i) for i in flame_model.masks.get("nose", []))
+    eyeball_set = set(int(i) for i in flame_model.masks.get("left_eyeball", [])) | set(
+        int(i) for i in flame_model.masks.get("right_eyeball", [])
+    )
+    eye_rim_set = set(int(i) for i in flame_model.masks.get("eye_region", [])) - eyeball_set
+    smooth_targets = [
+        u
+        for u in range(completed.shape[0])
+        if (0.0 < w[u] < 0.95 or u in eye_rim_set) and u not in nose_set and u not in eyeball_set
+    ]
+    if smooth_targets:
+        comp_next = completed.copy()
+        for u in smooth_targets:
+            nbs = [nb for nb, _ in graph[u] if nb not in eyeball_set]
+            if nbs:
+                avg = completed[nbs].mean(axis=0)
+                comp_next[u] = 0.80 * completed[u] + 0.20 * avg
+        completed = comp_next
+
+    # Kabul metriği: iç yüz bölgesinde (w > 0.99, göz kenarı hariç) VGGTFace yüzeyine ortalama uzaklık (< 0.5 mm olmalı)
+    not_eye_rim = np.array([int(vi) not in eye_rim_set for vi in idx], dtype=bool)
+    interior = (w[idx] > 0.99) & not_eye_rim
     if np.any(interior):
         err_mm = float(
             np.mean(np.linalg.norm(completed[idx[interior]] - aligned_targets[interior], axis=1)) * 1000.0

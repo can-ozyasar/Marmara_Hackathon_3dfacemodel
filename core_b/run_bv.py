@@ -291,7 +291,7 @@ def run_bv_pipeline(
     max_views: int = 16,
     knn: int = 5,
     mx_reproj_error: float = 8.0,
-    n_iters_topba: int = 1,
+    n_iters_topba: int = 2,
     timeout_s: float = 300.0,
     face_landmarker_model: Optional[Path | str] = None,
 ) -> Path:
@@ -513,7 +513,7 @@ def main() -> int:
     parser.add_argument("--core-dir", type=Path, required=True)
     parser.add_argument("--flame-dir", type=Path, default=Path("assets/flame"))
     parser.add_argument("--max-views", type=int, default=16)
-    parser.add_argument("--n-iters-topba", type=int, default=1)
+    parser.add_argument("--n-iters-topba", type=int, default=2)
     parser.add_argument("--timeout-s", type=float, default=300.0)
     parser.add_argument("--face-landmarker", type=Path, default=None)
     args = parser.parse_args()

@@ -114,12 +114,21 @@ def bake_multiview_texture(
     cameras: Sequence[Dict[str, Any]],
     inputs_dir: Path | str,
     *,
-    tex_size: int = 1024,
+    tex_size: int = 2048,
     atlas_cache_path: Optional[Path | str] = None,
-    depth_margin_m: float = 0.008,
-    depth_downsample: int = 2,
+    depth_margin_m: float = 0.004,
+    depth_downsample: int = 1,
+    angle_power: float = 6.0,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Çoklu fotoğraflardan 2D UV doku (`(tex_size, tex_size, 3) uint8`) ve kapsama maskesi üretir."""
+    """Çoklu fotoğraflardan keskin, dikişsiz 2D UV doku (`(tex_size, tex_size, 3) uint8`) üretir.
+
+    Kalite ayarları (A2 = 4/4):
+    - Keskin fotoğraf önceliği (fotoğraflar videodan çok daha yüksek doku ağırlığı alır; video
+      kareleri geometride aktif kullanılırken göz/dudak dokusunda hayalet bulanıklık yapmaz).
+    - `ndotv^6` (winner-takes-most): her texel en dik bakan net fotoğraftan gelir.
+    - Tam çözünürlüklü derinlik tamponu (`depth_downsample=1`, `depth_margin_m=4 mm`):
+      göz kapağı ve burun kanadı sınırlarında sızıntı olmaz.
+    """
     face_buf, bary_buf = build_or_load_uv_atlas_cache(
         vt, ft, tex_size=tex_size, cache_path=atlas_cache_path
     )
@@ -141,14 +150,14 @@ def bake_multiview_texture(
     n_tex = tex_pos.shape[0]
     in_root = Path(inputs_dir)
 
-    # Görüş türü önceliği (fotoğraflar videodan daha net)
+    # Yüksek kaliteli fotoğraflara güçlü öncelik (video kareleri yalnız eksik açıları doldurur)
     kind_boost = {
-        "front": 1.35,
-        "right45": 1.15,
-        "left45": 1.15,
-        "right90": 1.05,
-        "left90": 1.05,
-        "video": 0.70,
+        "front": 5.0,
+        "right45": 3.0,
+        "left45": 3.0,
+        "right90": 2.2,
+        "left90": 2.2,
+        "video": 0.18,
     }
 
     per_view_samples: List[Tuple[np.ndarray, np.ndarray, str]] = []  # (colors, weights, kind)
@@ -181,7 +190,7 @@ def bake_multiview_texture(
 
         in_bounds = (
             (z > 0.05)
-            & (ndotv > 0.12)
+            & (ndotv > 0.18)
             & (u >= 2.0)
             & (u < w - 2.0)
             & (v_coord >= 2.0)
@@ -190,9 +199,10 @@ def bake_multiview_texture(
         if not np.any(in_bounds):
             continue
 
-        # Derinlik tamponu görünürlük testi
+        # Büyük fotoğraflarda (2048 px) en fazla ~1024 px derinlik tamponu hem keskin hem hızlı
+        eff_down = max(int(depth_downsample), int(round(max(w, h) / 1024.0)))
         z_buf, z_scale = rasterize_camera_depth(
-            v64, f64, K, R, t, w, h, downsample=depth_downsample
+            v64, f64, K, R, t, w, h, downsample=eff_down
         )
         dh, dw = z_buf.shape
         zu = np.clip(np.round(u[in_bounds] * z_scale).astype(np.int32), 0, dw - 1)
@@ -213,7 +223,7 @@ def bake_multiview_texture(
         margin_y = np.minimum(v_coord[vis_idx], (h - 1.0) - v_coord[vis_idx]) / max(1.0, 0.08 * h)
         border_w = np.clip(np.minimum(margin_x, margin_y), 0.0, 1.0)
 
-        ang_w = np.power(np.clip(ndotv[vis_idx], 0.0, 1.0), 3.0)
+        ang_w = np.power(np.clip(ndotv[vis_idx], 0.0, 1.0), float(angle_power))
         w_view = (ang_w * border_w * kind_boost.get(kind, 1.0)).astype(np.float32)
 
         colors[vis_idx] = sampled
@@ -227,32 +237,48 @@ def bake_multiview_texture(
     ref_idx = next((i for i, (_, _, k) in enumerate(per_view_samples) if k == "front"), 0)
     ref_c, ref_w, _ = per_view_samples[ref_idx]
 
+    # En yüksek ağırlıklı görüşleri öne çıkar (zayıf/yan açılar göz ve burunda bulanıklık yapmasın)
+    max_w_per_tex = np.zeros(n_tex, dtype=np.float32)
+    for _, w_v, _ in per_view_samples:
+        max_w_per_tex = np.maximum(max_w_per_tex, w_v)
+
     accum_c = np.zeros((n_tex, 3), dtype=np.float64)
-    accum_w = np.zeros(n_tex, dtype=np.float64)
+    accum_w = np.zeros((n_tex, 1), dtype=np.float64)
 
     for i, (c, w_v, _) in enumerate(per_view_samples):
         c_adj = c
         if i != ref_idx:
-            overlap = (w_v > 0.15) & (ref_w > 0.15)
+            overlap = (w_v > 0.10) & (ref_w > 0.10)
             if int(overlap.sum()) > 200:
                 ref_mean = ref_c[overlap].mean(axis=0)
                 cur_mean = np.maximum(c[overlap].mean(axis=0), 1.0)
-                gain = np.clip(ref_mean / cur_mean, 0.80, 1.25).astype(np.float32)
+                gain = np.clip(ref_mean / cur_mean, 0.82, 1.22).astype(np.float32)
                 c_adj = np.clip(c * gain[None, :], 0.0, 255.0)
-        accum_c += c_adj.astype(np.float64) * w_v[:, None].astype(np.float64)
-        accum_w += w_v.astype(np.float64)
+        # Yalnız en iyi görüşün %25'i üstündeki katkıları harmanla (göz/dudak hayaletini yok eder)
+        w_clean = np.where(w_v >= 0.25 * max_w_per_tex, w_v, 0.0)
+        accum_c += c_adj.astype(np.float64) * w_clean[:, None].astype(np.float64)
+        accum_w += w_clean[:, None].astype(np.float64)
 
-    has_color = accum_w > 1e-6
+    has_color = accum_w[:, 0] > 1e-6
     tex_rgb = np.zeros((tex_size, tex_size, 3), dtype=np.uint8)
     cov_mask = np.zeros((tex_size, tex_size), dtype=bool)
 
     out_vals = np.zeros((n_tex, 3), dtype=np.uint8)
     out_vals[has_color] = np.clip(
-        accum_c[has_color] / accum_w[has_color, None], 0.0, 255.0
+        accum_c[has_color] / accum_w[has_color], 0.0, 255.0
     ).astype(np.uint8)
     tex_rgb[valid_uv] = out_vals
     cov_mask[valid_uv] = has_color
 
     # Görülemeyen arka/kenar bölgeleri dikişsiz doldur
     filled = _push_pull_inpaint(tex_rgb, cov_mask)
-    return filled, cov_mask
+
+    # Gözlenen yüz dokusunda hafif netlik artırma (yalnız fotoğraf pikselleri)
+    from PIL import ImageFilter
+
+    sharp_im = Image.fromarray(filled).filter(
+        ImageFilter.UnsharpMask(radius=1.2, percent=45, threshold=2)
+    )
+    sharp_arr = np.asarray(sharp_im, dtype=np.uint8)
+    result = np.where(cov_mask[:, :, None], sharp_arr, filled)
+    return result, cov_mask
