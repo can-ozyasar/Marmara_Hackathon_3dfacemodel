@@ -196,6 +196,13 @@ def extract_video_frames(
         )
         return [], warnings
 
+    # iPhone/Samsung dikey videolarında (rotation=-90) otomatik yön düzeltmeyi garanti et
+    if hasattr(cv2, "CAP_PROP_ORIENTATION_AUTO"):
+        try:
+            cap.set(cv2.CAP_PROP_ORIENTATION_AUTO, 1)
+        except Exception:
+            pass
+
     fps = cap.get(cv2.CAP_PROP_FPS)
     if not np.isfinite(fps) or fps <= 1.0 or fps > 240.0:
         fps = 30.0
