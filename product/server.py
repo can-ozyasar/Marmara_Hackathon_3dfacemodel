@@ -119,7 +119,13 @@ def _make_template_core(inputs_dir: Path, core_dir: Path, entries: List[Dict[str
     )
 
 
-def _run_job_pipeline(job_id: str, person_dir: Path, slot_files: Dict[str, Path], video_path: Optional[Path]) -> None:
+def _run_job_pipeline(
+    job_id: str,
+    person_dir: Path,
+    slot_files: Dict[str, Path],
+    video_path: Optional[Path],
+    extra_files: Optional[List[Path]] = None,
+) -> None:
     try:
         inputs_dir = person_dir / "inputs"
         core_dir = person_dir / "core"
@@ -128,6 +134,7 @@ def _run_job_pipeline(job_id: str, person_dir: Path, slot_files: Dict[str, Path]
         entries, prep_warnings = prepare_inputs_dir(
             slot_files,
             inputs_dir,
+            extra_files=extra_files,
             video_path=video_path,
             face_landmarker_model=CONFIG["face_landmarker"],
         )
@@ -244,6 +251,7 @@ async def api_reconstruct(
     left45: UploadFile = File(...),
     right90: Optional[UploadFile] = File(None),
     left90: Optional[UploadFile] = File(None),
+    bottom: Optional[UploadFile] = File(None),
     video: Optional[UploadFile] = File(None),
 ) -> Dict[str, str]:
     job_id = uuid.uuid4().hex[:10]
@@ -269,6 +277,15 @@ async def api_reconstruct(
         dst.write_bytes(raw_bytes)
         slot_files[slot] = dst
 
+    extra_files: List[Path] = []
+    if bottom is not None and bottom.filename:
+        b_bytes = await bottom.read()
+        if b_bytes:
+            bsuf = Path(bottom.filename).suffix or ".jpg"
+            bdst = raw_dir / f"bottom{bsuf}"
+            bdst.write_bytes(b_bytes)
+            extra_files.append(bdst)
+
     video_path: Optional[Path] = None
     if video is not None and video.filename:
         v_bytes = await video.read()
@@ -292,7 +309,7 @@ async def api_reconstruct(
 
     th = threading.Thread(
         target=_run_job_pipeline,
-        args=(job_id, person_dir, slot_files, video_path),
+        args=(job_id, person_dir, slot_files, video_path, extra_files),
         daemon=True,
     )
     th.start()

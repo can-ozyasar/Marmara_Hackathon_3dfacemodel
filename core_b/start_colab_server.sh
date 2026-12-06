@@ -119,7 +119,7 @@ if [[ "$SERVER_OK" -ne 1 ]]; then
   exit 1
 fi
 
-echo "[3/3] cloudflared tüneli başlatılıyor..."
+echo "[3/3] cloudflared tüneli (--protocol http2) başlatılıyor..."
 CF_BIN="$(command -v cloudflared 2>/dev/null || echo /tmp/cloudflared)"
 if [[ ! -x "$CF_BIN" ]]; then
   curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 \
@@ -127,8 +127,37 @@ if [[ ! -x "$CF_BIN" ]]; then
   chmod +x "$CF_BIN"
 fi
 
-trap 'kill "$WORKER_PID" "$SERVER_PID" 2>/dev/null || true' EXIT
-echo "================================================================"
-echo "Aşağıdaki https://*.trycloudflare.com adresini laptop tarayıcısında açın:"
-echo "================================================================"
-"$CF_BIN" tunnel --no-autoupdate --url http://127.0.0.1:8000
+pkill -f "cloudflared tunnel" 2>/dev/null || true
+rm -f "${LOG_DIR}/cloudflared.log"
+"$CF_BIN" tunnel --no-autoupdate --protocol http2 --url http://127.0.0.1:8000 \
+  > "${LOG_DIR}/cloudflared.log" 2>&1 &
+CF_PID=$!
+
+trap 'kill "$CF_PID" "$WORKER_PID" "$SERVER_PID" 2>/dev/null || true' EXIT
+
+TUNNEL_URL=""
+for _ in $(seq 1 30); do
+  TUNNEL_URL="$(grep -oE 'https://[a-zA-Z0-9.-]+\.trycloudflare\.com' "${LOG_DIR}/cloudflared.log" 2>/dev/null | head -n 1 || true)"
+  if [[ -n "$TUNNEL_URL" ]]; then
+    break
+  fi
+  sleep 1
+done
+
+if [[ -n "$TUNNEL_URL" ]]; then
+  echo "================================================================"
+  echo "✅ CANLI UYGULAMA HAZIR! LAPTOP TARAYICISINDA BU ADRESİ AÇ:"
+  echo "   ${TUNNEL_URL}"
+  echo "================================================================"
+  echo "${TUNNEL_URL}" > /tmp/planb_tunnel_url.txt
+else
+  echo "[UYARI] Cloudflare URL alınamadı! cloudflared.log:"
+  tail -n 30 "${LOG_DIR}/cloudflared.log" || true
+  exit 1
+fi
+
+# Tünel açık kaldığı sürece bekle (sunucu canlı istek loglarını akıt)
+tail -f "${LOG_DIR}/server.log" "${LOG_DIR}/worker.log" &
+TAIL_PID=$!
+wait "$CF_PID"
+kill "$TAIL_PID" 2>/dev/null || true
