@@ -432,16 +432,74 @@ def complete_head_from_face_mesh(
             reg_lambda=reg_lambda,
         )
 
-    # 4. Jeodezik smoothstep ile dikişsiz yüz harmanlama + göz küresi ve burun deliği koruması
+    # 4. Jeodezik smoothstep ile dikişsiz yüz harmanlama + iç boşluk (göz yuvası, burun deliği
+    #    tüpü, ağız içi) koruması: VGGTFace ön-yüz şablonu düz olduğu için bu 3 kapalı iç boşluk
+    #    FLAME'in oturtulmuş anatomik derinliğinde (`w = 0`, 3-4 mm yumuşak geçiş) kalmalıdır;
+    #    böylece göz küresini delen yay, burun deliği içindeki deri tıkacı ve dudak içi katlanması
+    #    dış yüz/burun/dudak şekline hiç dokunmadan tamamen engellenir.
+    from product.texture_bake import compute_vertex_normals
+
+    v_tmpl = flame_model.v_template.astype(np.float64)
+    n_tmpl = compute_vertex_normals(v_tmpl, flame_model.faces).astype(np.float64)
+
+    eb_all_idx = np.union1d(
+        flame_model.masks.get("left_eyeball", np.empty(0, dtype=np.int64)),
+        flame_model.masks.get("right_eyeball", np.empty(0, dtype=np.int64)),
+    ).astype(np.int64)
+    eb_set = set(int(i) for i in eb_all_idx)
+    non_eb = np.array([i for i in range(v_tmpl.shape[0]) if i not in eb_set], dtype=np.int64)
+
+    # 4a. Göz küresi içi soket cebi (eyeball küresinin içinde kalan 192 iç vertex)
+    eye_bag_list: List[int] = []
+    for side in ("left", "right"):
+        eb = flame_model.masks.get(f"{side}_eyeball")
+        if eb is not None and len(eb) > 0:
+            eb_pts = v_tmpl[eb]
+            eb_c = eb_pts.mean(axis=0)
+            eb_r = float(np.linalg.norm(eb_pts - eb_c, axis=1).mean())
+            d_eb = np.linalg.norm(v_tmpl[non_eb] - eb_c, axis=1)
+            eye_bag_list.extend(non_eb[d_eb < eb_r + 0.0005].tolist())
+
+    # 4b. Burun deliği iç tüpü (nostril tavanı/iç duvarı: dış burun ucuna ve kanatlara dokunmaz!)
+    auto_nostril: List[int] = []
+    nose_arr = flame_model.masks.get("nose")
+    if nose_arr is not None and len(nose_arr) > 0:
+        nv = v_tmpl[nose_arr]
+        nn = n_tmpl[nose_arr]
+        n_int = nose_arr[
+            (nv[:, 1] > -0.032)
+            & (nv[:, 1] < -0.012)
+            & (np.abs(nv[:, 0]) > 0.003)
+            & (np.abs(nv[:, 0]) < 0.018)
+            & (nv[:, 2] > 0.050)
+            & (nv[:, 2] < 0.070)
+            & (nn[:, 1] < -0.45)
+        ]
+        auto_nostril.extend(int(i) for i in n_int)
+    if nostril_vertex_indices:
+        auto_nostril.extend(int(i) for i in nostril_vertex_indices)
+
+    # 4c. Kapalı ağız içi çukuru (dış dudaklara dokunmaz, yalnızca içeri katlanan ağız cebi)
+    inner_mouth = [
+        int(i)
+        for i in non_eb
+        if (-0.075 < v_tmpl[i, 1] < -0.032)
+        and (abs(v_tmpl[i, 0]) < 0.035)
+        and (0.010 < v_tmpl[i, 2] < 0.056)
+        and (n_tmpl[i, 2] < 0.25)
+    ]
+
+    cavity_seeds = sorted(set(eye_bag_list) | set(auto_nostril) | set(inner_mouth))
+
     w = compute_face_blend_weights(
         flame_model,
         mapping.flame_vertex_indices,
         blend_band_m=blend_band_m,
-        nostril_vertex_indices=nostril_vertex_indices,
+        nostril_vertex_indices=cavity_seeds if cavity_seeds else None,
+        nostril_fade_m=0.0035,
     )
 
-    # Göz küreleri (left_eyeball / right_eyeball) FLAME'in iç küresel geometrisinde kalmalı;
-    # yüz cildi haritasıyla çekilirse göz içi pütürlenir veya göz pınarı kıvrılır.
+    # Göz küreleri (left_eyeball / right_eyeball) FLAME'in iç küresel geometrisinde kalmalı
     for eye_key in ("left_eyeball", "right_eyeball"):
         if eye_key in flame_model.masks:
             w[flame_model.masks[eye_key]] = 0.0
