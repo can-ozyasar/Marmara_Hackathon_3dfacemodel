@@ -315,8 +315,9 @@ def bake_multiview_texture(
         tc = np.asarray(c["t"], dtype=np.float64).reshape(3)
         cc = -Rc.T @ tc
         f_cos = float(cc[2] / max(np.linalg.norm(cc), 1e-9))
-        # Açıkça "front" etiketli ve gerçekten öne bakan kameraya ufak öncelik
-        score = f_cos + (0.05 if str(c.get("kind", "")) == "front" else 0.0)
+        v_pitch = abs(float(cc[1] / max(np.linalg.norm(cc), 1e-9)))
+        # Göz hizasında tam karşıdan bakan ön fotoğrafı seç (yukarı/aşağı eğik çekimleri cezalandır)
+        score = f_cos - 0.35 * v_pitch + (0.05 if str(c.get("kind", "")) == "front" else 0.0)
         if f_cos > 0.82 and score > best_front_score:
             best_front_score = score
             front_cam_img = str(c["image"])
@@ -387,10 +388,28 @@ def bake_multiview_texture(
         # Yumuşak açı tabanı: 0.18..0.38 arası grazing bölgede ağırlık sıfıra iner (duvar/kenar halesi yok)
         nd = np.clip(ndotv[vis_idx], 0.0, 1.0)
         ang_w = np.power(nd, float(angle_power)) * _smoothstep(0.18, 0.38, nd)
-        ba_mult = 1.0 if bool(cam.get("ba_refined", True)) else 0.30
+        is_ba = bool(cam.get("ba_refined", True))
+        if is_ba:
+            ba_mult = np.ones(vis_idx.shape[0], dtype=np.float64)
+        else:
+            # BA'dan düşen (0 yüz izli) arka kafa açıları yalnızca arka saçta (`z < -0.045`) aktif kalsın;
+            # kulak/şakak/yüz bölgesine (`z > -0.025`) kayıp "çift kulak" yapamasın!
+            z_vis = tex_pos[vis_idx, 2]
+            ba_mult = 0.02 + 0.43 * (1.0 - _smoothstep(-0.050, -0.025, z_vis))
         is_true_front = front_cam_img is not None and str(cam["image"]) == front_cam_img
         eff_kind = "front" if is_true_front else kind
         w_view = (ang_w * border_w * sil_w * _KIND_BOOST.get(eff_kind, 1.0) * ba_mult).astype(np.float64)
+        # Kulak bölgesinde (|x| > 65 mm) düz ön kamera arka duvarı taşırır; yan açıları öne çıkar
+        ear_sub = (
+            (np.abs(tex_pos[vis_idx, 0]) > 0.065)
+            & (tex_pos[vis_idx, 1] > -0.055)
+            & (tex_pos[vis_idx, 1] < 0.035)
+            & (tex_pos[vis_idx, 2] > -0.055)
+            & (tex_pos[vis_idx, 2] < 0.015)
+        )
+        if np.any(ear_sub):
+            lat_cos = np.abs(view_dir[vis_idx[ear_sub], 0])
+            w_view[ear_sub] *= 0.12 + 0.88 * _smoothstep(0.25, 0.55, lat_cos)
         if front_cam_img is not None and not is_true_front:
             eb_sub = is_eyeball_tex[vis_idx]
             if np.any(eb_sub):
@@ -420,9 +439,17 @@ def bake_multiview_texture(
         yy = y_tex[ii]
         ny = tex_nrm[ii, 1]
         low = yy < neck_soft_y
-        # Çene altı (aşağı bakan submental bölge) beyaz tişört parlamasını da temizle
+        # Çene altı (aşağı bakan submental bölge) ve kulak kenarı beyaz duvar parlamasını temizle
         under_chin = (yy < -0.075) & (ny < -0.35) & (~low)
-        if not np.any(low) and not np.any(under_chin):
+        ear_rim = (
+            (np.abs(tex_pos[ii, 0]) > 0.065)
+            & (yy > -0.055)
+            & (yy < 0.035)
+            & (tex_pos[ii, 2] > -0.055)
+            & (tex_pos[ii, 2] < 0.015)
+        )
+        white_guard = under_chin | ear_rim
+        if not np.any(low) and not np.any(white_guard):
             continue
         w_new = vw["w"].copy()
         if np.any(low):
@@ -436,15 +463,15 @@ def bake_multiview_texture(
             factor = skin_like
             factor[drop] = 0.0
             w_new[low] *= factor
-        if np.any(under_chin):
-            c_uc = vw["col"][under_chin].astype(np.float64)
+        if np.any(white_guard):
+            c_uc = vw["col"][white_guard].astype(np.float64)
             lum_uc = c_uc.mean(axis=1)
             chr_uc = (c_uc[:, 0] - c_uc[:, 2]) / np.maximum(lum_uc, 1.0)
             white_cloth = (lum_uc > skin_lum + 35.0) & (chr_uc < 0.06)
             if np.any(white_cloth):
-                sub = w_new[under_chin]
+                sub = w_new[white_guard]
                 sub[white_cloth] = 0.0
-                w_new[under_chin] = sub
+                w_new[white_guard] = sub
         vw["w"] = w_new
 
     # ------------------------------------------------------------------ 3. Yumuşak rampa ağırlıkları
@@ -523,19 +550,19 @@ def bake_multiview_texture(
     alpha = _smoothstep(0.50, 0.99, blurred[valid_uv]) * has_color
     final_vals = alpha[:, None] * obs_vals + (1.0 - alpha[:, None]) * diffused
 
-    # Alt görünüm (A4): görülemeyen derin burun deliği içini doğal anatomik gölgeyle yumuşak koyulaştır
-    nostril_cav = (
-        (alpha < 0.35)
-        & (tex_pos[:, 1] > -0.036)
-        & (tex_pos[:, 1] < -0.008)
-        & (np.abs(tex_pos[:, 0]) > 0.003)
-        & (np.abs(tex_pos[:, 0]) < 0.020)
-        & (tex_pos[:, 2] > 0.048)
-        & (tex_nrm[:, 1] < -0.25)
+    # Alt görünüm (A4): görülemeyen derin burun deliği içine KESKİN SINIRSIZ yumuşak anatomik gölge
+    ax = np.abs(tex_pos[:, 0])
+    w_cav = (
+        (1.0 - _smoothstep(0.0, 0.45, alpha))
+        * (1.0 - _smoothstep(-0.78, -0.20, tex_nrm[:, 1]))
+        * _smoothstep(0.002, 0.006, ax)
+        * (1.0 - _smoothstep(0.015, 0.022, ax))
+        * _smoothstep(-0.038, -0.028, tex_pos[:, 1])
+        * (1.0 - _smoothstep(-0.014, -0.006, tex_pos[:, 1]))
+        * _smoothstep(0.044, 0.056, tex_pos[:, 2])
     )
-    if np.any(nostril_cav):
-        cav_shade = 0.42 + 0.58 * np.clip(alpha[nostril_cav] / 0.35, 0.0, 1.0)
-        final_vals[nostril_cav] *= cav_shade[:, None]
+    if np.any(w_cav > 1e-4):
+        final_vals *= (1.0 - 0.34 * w_cav)[:, None]
 
     tex = np.zeros((tex_size, tex_size, 3), dtype=np.uint8)
     tex[valid_uv] = np.clip(final_vals, 0.0, 255.0).astype(np.uint8)
