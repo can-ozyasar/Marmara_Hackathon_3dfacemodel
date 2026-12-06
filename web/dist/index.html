@@ -1,0 +1,232 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>3D Burun Simülasyonu — Pro Sicht Hackathon</title>
+  <script type="module" crossorigin src="./assets/index-lSpLzgep.js"></script>
+  <link rel="stylesheet" crossorigin href="./assets/index-B8cfrVTB.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-dot"></div>
+      <div>
+        <h1>3D Burun Simülasyonu</h1>
+        <span class="subtitle">Klinik 3D Öncesi / Sonrası Planlama</span>
+      </div>
+    </div>
+
+    <div class="topbar-center">
+      <div class="mode-group" role="group" aria-label="Karşılaştırma Modu">
+        <button class="pill active" data-mode="single">Tek Görünüm</button>
+        <button class="pill" data-mode="side">Yan Yana (Öncesi / Sonrası)</button>
+        <button class="pill" data-mode="curtain">Perde (Kaydırmalı)</button>
+      </div>
+      <div class="overlay-group">
+        <button class="pill-toggle" id="btnHeatmap" title="F16: mm Fark Isı Haritası">mm Fark Haritası</button>
+        <button class="pill-toggle" id="btnMeasure" title="F15: Klinik Ölçüm Çizgileri">Ölçüm Çizgileri</button>
+      </div>
+    </div>
+
+    <div class="topbar-right">
+      <div class="timer-chip" id="timerChip" title="F18: Yüklemeden modele geçen süre">
+        <span class="timer-label">Süre</span>
+        <strong id="timerValue">00:00.0</strong>
+      </div>
+      <button class="btn-outline" id="btnOpenUpload">Fotoğraf Yükle</button>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <!-- Sol / Üst: 3D Sahne -->
+    <section class="stage-area">
+      <!-- F10: 6 Standart Klinik Görünüm Çubuğu -->
+      <div class="views-bar" id="viewsBar">
+        <button class="view-btn active" data-view="front">Ön 0°</button>
+        <button class="view-btn" data-view="right45">Sağ Çapraz +45°</button>
+        <button class="view-btn" data-view="right_profile">Sağ Profil +90°</button>
+        <button class="view-btn" data-view="left45">Sol Çapraz −45°</button>
+        <button class="view-btn" data-view="left_profile">Sol Profil −90°</button>
+        <button class="view-btn" data-view="bottom">Alt</button>
+      </div>
+
+      <!-- 3D Viewport -->
+      <div class="viewport-wrap" id="viewportWrap">
+        <canvas id="glCanvas"></canvas>
+
+        <!-- Öncesi / Sonrası Etiketleri (F8 & F9) -->
+        <div class="stage-badge left hidden" id="badgeBefore">Öncesi</div>
+        <div class="stage-badge right hidden" id="badgeAfter">Sonrası</div>
+
+        <!-- F9: Kaydırmalı Perde Bölücüsü -->
+        <div class="curtain-divider hidden" id="curtainDivider">
+          <div class="curtain-handle">⇄</div>
+        </div>
+
+        <!-- F16: mm Fark Haritası Renk Skalası -->
+        <div class="heatmap-legend hidden" id="heatmapLegend">
+          <span>0 mm</span>
+          <div class="heatmap-bar"></div>
+          <span>5+ mm</span>
+        </div>
+
+        <!-- F15: Klinik Ölçümler Paneli -->
+        <aside class="metrics-hud hidden" id="metricsHud">
+          <h3>Klinik Ölçümler</h3>
+          <div class="metrics-grid" id="metricsGrid"></div>
+        </aside>
+
+        <!-- Boş / Yükleme Durumu -->
+        <div class="empty-state" id="emptyState">
+          <div class="empty-card">
+            <h2>Henüz 3D model yüklenmedi</h2>
+            <p>Ön, sağ çapraz (+45°) ve sol çapraz (−45°) telefon fotoğraflarını yükleyerek kişiye özgü dokulu 3D kafa üretin.</p>
+            <div class="empty-actions">
+              <button class="btn-primary" id="btnStartUpload">Fotoğraf / Video Yükle</button>
+              <label class="btn-outline file-label">
+                Hazır GLB Aç
+                <input type="file" id="localGlbInput" accept=".glb" hidden />
+              </label>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- İlerleme ve F2 Uyarı Şeridi -->
+      <div class="status-strip hidden" id="statusStrip">
+        <div class="progress-row">
+          <span id="stageLabel">Hazırlanıyor...</span>
+          <span id="progressPct">0%</span>
+        </div>
+        <div class="progress-track"><div class="progress-fill" id="progressFill"></div></div>
+        <ul class="warnings-list" id="warningsList"></ul>
+      </div>
+    </section>
+
+    <!-- Sağ: 12 Burun Aracı & Dışa Aktarma Paneli -->
+    <aside class="control-panel">
+      <div class="panel-header">
+        <div class="tabs">
+          <button class="tab-btn active" data-tab="temel">Temel Araçlar (6)</button>
+          <button class="tab-btn" data-tab="ek">Ek Araçlar (6)</button>
+        </div>
+        <div class="history-actions">
+          <button class="btn-icon" id="btnUndo" title="Geri Al (F11)" disabled>↶ Geri Al</button>
+          <button class="btn-icon" id="btnRedo" title="İleri Al" disabled>↷</button>
+          <button class="btn-icon danger" id="btnReset" title="Tümünü Sıfırla (F11)">Sıfırla</button>
+        </div>
+      </div>
+
+      <div class="sliders-container" id="slidersContainer"></div>
+
+      <div class="export-panel">
+        <h3>Dışa Aktarma (F12 & F17)</h3>
+        <div class="export-grid">
+          <button class="btn-primary" id="btnExportBefore" disabled>Öncesi GLB</button>
+          <button class="btn-outline" id="btnExportAfter" disabled>Sonrası GLB</button>
+          <button class="btn-outline" id="btnExportJson" disabled>Değişiklik JSON</button>
+          <button class="btn-outline" id="btnExportSheetPng" disabled>6 Görünüm PNG</button>
+          <button class="btn-outline span-2" id="btnExportSheetPdf" disabled>6 Görünüm Klinik Pafta (PDF)</button>
+        </div>
+      </div>
+    </aside>
+  </main>
+
+  <!-- F1: Fotoğraf & Video Yükleme Modalı -->
+  <div class="modal-backdrop hidden" id="uploadModal">
+    <div class="modal">
+      <div class="modal-head">
+        <div>
+          <h2>Fotoğraf ve Video Yükleme</h2>
+          <p>En iyi sonuç için nötr ifade, eşit ışık, gözlüksüz ve alın açık çekim yapın.</p>
+        </div>
+        <button class="btn-close" id="btnCloseUpload" aria-label="Kapat">✕</button>
+      </div>
+
+      <form id="uploadForm">
+        <h3 class="section-title">Zorunlu 3 Fotoğraf (F1)</h3>
+        <div class="upload-grid">
+          <label class="drop-card" data-slot="front">
+            <input type="file" name="front" accept="image/*,.heic,.heif" required hidden />
+            <div class="pose-svg">
+              <svg viewBox="0 0 80 80"><ellipse cx="40" cy="40" rx="22" ry="28" fill="none" stroke="currentColor" stroke-width="2.5"/><circle cx="32" cy="34" r="2.2" fill="currentColor"/><circle cx="48" cy="34" r="2.2" fill="currentColor"/><path d="M40 34v12l-3 2" fill="none" stroke="currentColor" stroke-width="2"/><path d="M33 54q7 4 14 0" fill="none" stroke="currentColor" stroke-width="2"/></svg>
+            </div>
+            <img class="thumb hidden" alt="Ön önizleme" />
+            <strong>Ön Fotoğraf (0°)</strong>
+            <span>Yüz tam kameraya dönük</span>
+          </label>
+
+          <label class="drop-card" data-slot="right45">
+            <input type="file" name="right45" accept="image/*,.heic,.heif" required hidden />
+            <div class="pose-svg">
+              <svg viewBox="0 0 80 80"><ellipse cx="40" cy="40" rx="21" ry="28" fill="none" stroke="currentColor" stroke-width="2.5"/><circle cx="36" cy="34" r="2.2" fill="currentColor"/><circle cx="50" cy="34" r="2.2" fill="currentColor"/><path d="M45 34l5 11-5 2" fill="none" stroke="currentColor" stroke-width="2"/><path d="M38 54q6 3 11-1" fill="none" stroke="currentColor" stroke-width="2"/></svg>
+            </div>
+            <img class="thumb hidden" alt="Sağ çapraz önizleme" />
+            <strong>Sağ Çapraz (+45°)</strong>
+            <span>Baş sağa ~45° dönük</span>
+          </label>
+
+          <label class="drop-card" data-slot="left45">
+            <input type="file" name="left45" accept="image/*,.heic,.heif" required hidden />
+            <div class="pose-svg">
+              <svg viewBox="0 0 80 80"><ellipse cx="40" cy="40" rx="21" ry="28" fill="none" stroke="currentColor" stroke-width="2.5"/><circle cx="30" cy="34" r="2.2" fill="currentColor"/><circle cx="44" cy="34" r="2.2" fill="currentColor"/><path d="M35 34l-5 11 5 2" fill="none" stroke="currentColor" stroke-width="2"/><path d="M31 53q5 4 11 1" fill="none" stroke="currentColor" stroke-width="2"/></svg>
+            </div>
+            <img class="thumb hidden" alt="Sol çapraz önizleme" />
+            <strong>Sol Çapraz (−45°)</strong>
+            <span>Baş sola ~45° dönük</span>
+          </label>
+        </div>
+
+        <h3 class="section-title">İsteğe Bağlı (Profil, Alt Açı &amp; +5 Video Bonusu)</h3>
+        <div class="upload-grid" style="grid-template-columns: repeat(2, 1fr);">
+          <label class="drop-card optional" data-slot="right90">
+            <input type="file" name="right90" accept="image/*,.heic,.heif" hidden />
+            <div class="pose-svg">
+              <svg viewBox="0 0 80 80"><path d="M38 14c14 0 20 10 20 22l5 8-5 3v7c0 6-6 12-16 12-14 0-22-11-22-26s6-26 18-26z" fill="none" stroke="currentColor" stroke-width="2.5"/></svg>
+            </div>
+            <img class="thumb hidden" alt="Sağ profil önizleme" />
+            <strong>Sağ Profil (+90°)</strong>
+            <span>Burun kemerini netleştirir</span>
+          </label>
+
+          <label class="drop-card optional" data-slot="left90">
+            <input type="file" name="left90" accept="image/*,.heic,.heif" hidden />
+            <div class="pose-svg">
+              <svg viewBox="0 0 80 80"><path d="M42 14c-14 0-20 10-20 22l-5 8 5 3v7c0 6 6 12 16 12 14 0 22-11 22-26s-6-26-18-26z" fill="none" stroke="currentColor" stroke-width="2.5"/></svg>
+            </div>
+            <img class="thumb hidden" alt="Sol profil önizleme" />
+            <strong>Sol Profil (−90°)</strong>
+            <span>Sol yan profil</span>
+          </label>
+
+          <label class="drop-card optional" data-slot="bottom">
+            <input type="file" name="bottom" accept="image/*,.heic,.heif" hidden />
+            <div class="pose-svg">
+              <svg viewBox="0 0 80 80"><path d="M22 52 L40 20 L58 52 Q40 60 22 52 Z" fill="none" stroke="currentColor" stroke-width="2.5"/><ellipse cx="33" cy="46" rx="4" ry="6" fill="currentColor"/><ellipse cx="47" cy="46" rx="4" ry="6" fill="currentColor"/></svg>
+            </div>
+            <img class="thumb hidden" alt="Alt görünüm önizleme" />
+            <strong>Alt Açı (Burun Delikleri)</strong>
+            <span>Burun tabanı &amp; delikleri (A4)</span>
+          </label>
+
+          <label class="drop-card optional" data-slot="video">
+            <input type="file" name="video" accept="video/mp4,video/quicktime,video/*" hidden />
+            <div class="pose-svg">
+              <svg viewBox="0 0 80 80"><rect x="14" y="24" width="38" height="32" rx="5" fill="none" stroke="currentColor" stroke-width="2.5"/><polygon points="52,35 67,27 67,53 52,45" fill="none" stroke="currentColor" stroke-width="2.5"/></svg>
+            </div>
+            <strong id="videoLabel">Kısa Video (5–10 sn)</strong>
+            <span>Sağdan sola yavaşça dönüş (+5)</span>
+          </label>
+        </div>
+
+        <div class="modal-footer">
+          <div class="form-hint" id="formHint">3 zorunlu fotoğraf seçildiğinde üretim başlatılabilir.</div>
+          <button type="submit" class="btn-primary lg" id="btnSubmitUpload">3D Kafa Üret</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+</body>
+</html>

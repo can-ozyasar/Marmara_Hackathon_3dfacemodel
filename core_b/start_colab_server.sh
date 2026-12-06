@@ -21,36 +21,12 @@ echo "================================================================"
 echo "[Başlatıcı] REPO=${REPO_ROOT} | MODE=${MODE} | PY=${PY_BIN}"
 echo "================================================================"
 
-# [0/3] Web arayüzü (web/dist): önce npm ile güncel derlemeyi dene, olmazsa dataset yedeğinden kopyala
-NEED_WEB=0
+# [0/3] Web arayüzü (web/dist) repoda ön-derlenmiş gelir; yalnız eksikse npm/yedek dene
 if [[ ! -f "${REPO_ROOT}/web/dist/index.html" ]]; then
-  NEED_WEB=1
-elif [[ "${REPO_ROOT}/web/src/main.js" -nt "${REPO_ROOT}/web/dist/index.html" ]]; then
-  NEED_WEB=1
-fi
-
-if [[ "$NEED_WEB" -eq 1 ]]; then
-  BUILD_OK=0
-  if command -v npm >/dev/null 2>&1; then
-    echo "[0/3] Güncel web arayüzü derleniyor (Node: $(node -v 2>/dev/null || echo '?'))..."
-    if (cd "${REPO_ROOT}/web" && ([[ -d node_modules ]] || npm install --no-audit --no-fund) && npm run build) > "${LOG_DIR}/web_build.log" 2>&1; then
-      BUILD_OK=1
-      echo "      web/dist başarıyla derlendi."
-    else
-      echo "      [UYARI] npm build başarısız oldu (eski Node olabilir), yedek web_dist kopyalanıyor..."
-      tail -n 10 "${LOG_DIR}/web_build.log" || true
-    fi
-  fi
-  if [[ "$BUILD_OK" -eq 0 ]]; then
-    if [[ -n "${HACK_DRIVE_ROOT:-}" && -f "${HACK_DRIVE_ROOT}/web_dist/dist/index.html" ]]; then
-      rm -rf "${REPO_ROOT}/web/dist" && cp -r "${HACK_DRIVE_ROOT}/web_dist/dist" "${REPO_ROOT}/web/dist"
-      echo "      web/dist yedekten kopyalandı (${HACK_DRIVE_ROOT}/web_dist/dist)."
-    elif [[ -n "${HACK_DRIVE_ROOT:-}" && -f "${HACK_DRIVE_ROOT}/web_dist/index.html" ]]; then
-      rm -rf "${REPO_ROOT}/web/dist" && cp -r "${HACK_DRIVE_ROOT}/web_dist" "${REPO_ROOT}/web/dist"
-      echo "      web/dist yedekten kopyalandı (${HACK_DRIVE_ROOT}/web_dist)."
-    else
-      echo "      [UYARI] web/dist bulunamadı — API yine de çalışacaktır."
-    fi
+  if [[ -n "${HACK_DRIVE_ROOT:-}" && -f "${HACK_DRIVE_ROOT}/web_dist/dist/index.html" ]]; then
+    rm -rf "${REPO_ROOT}/web/dist" && cp -r "${HACK_DRIVE_ROOT}/web_dist/dist" "${REPO_ROOT}/web/dist"
+  elif command -v npm >/dev/null 2>&1; then
+    (cd "${REPO_ROOT}/web" && ([[ -d node_modules ]] || npm install --no-audit --no-fund) && npm run build) > "${LOG_DIR}/web_build.log" 2>&1 || true
   fi
 fi
 
