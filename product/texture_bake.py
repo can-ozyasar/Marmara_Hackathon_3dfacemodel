@@ -389,11 +389,13 @@ def bake_multiview_texture(
         nd = np.clip(ndotv[vis_idx], 0.0, 1.0)
         ang_w = np.power(nd, float(angle_power)) * _smoothstep(0.18, 0.38, nd)
         is_ba = bool(cam.get("ba_refined", True))
-        if is_ba:
+        # Kamera kafa arkasından bakıyorsa (z_cam_center < -0.02 * r) veya BA'dan düştüyse
+        # yalnızca arka saç bölgesinde (`z < -0.045`) aktif kalsın; kulak/şakak/yüzde çift kulak yapmasın!
+        cam_z_cos = float(cam_center[2] / max(np.linalg.norm(cam_center), 1e-9))
+        is_rear_cam = cam_z_cos < -0.05
+        if is_ba and not is_rear_cam:
             ba_mult = np.ones(vis_idx.shape[0], dtype=np.float64)
         else:
-            # BA'dan düşen (0 yüz izli) arka kafa açıları yalnızca arka saçta (`z < -0.045`) aktif kalsın;
-            # kulak/şakak/yüz bölgesine (`z > -0.025`) kayıp "çift kulak" yapamasın!
             z_vis = tex_pos[vis_idx, 2]
             ba_mult = 0.02 + 0.43 * (1.0 - _smoothstep(-0.050, -0.025, z_vis))
         is_true_front = front_cam_img is not None and str(cam["image"]) == front_cam_img

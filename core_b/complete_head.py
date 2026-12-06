@@ -451,13 +451,37 @@ def complete_head_from_face_mesh(
     wm = w[idx, None].astype(np.float64)
     completed[idx] = wm * aligned_targets + (1.0 - wm) * completed[idx]
 
-    # Sınır geçiş bandında (0 < w < 0.95) ve göz kapağı kenarında 1 mikro-Laplacian yumuşatma
-    # (burun maskesi w≈1 olduğu için burun keskinliğine dokunulmaz!)
+    # Tekil aykırı nokta / iğne (spike) koruması: gerçek burun kemeri 50+ komşu vertex'i
+    # yumuşakça birlikte taşır (komşu farkı <1 mm); BA'dan kaçan 1-2 aykırı nokta ise
+    # komşularından >3 mm fırlar. Bu filtre gerçek buruna dokunmadan iğneleri tamamen siler!
     graph = build_edge_graph(flame_model.v_template, flame_model.faces)
-    nose_set = set(int(i) for i in flame_model.masks.get("nose", []))
     eyeball_set = set(int(i) for i in flame_model.masks.get("left_eyeball", [])) | set(
         int(i) for i in flame_model.masks.get("right_eyeball", [])
     )
+    disp = completed - flame_fitted.astype(np.float64)
+    # Aşırı tekil sapma tavanı (16 mm)
+    disp_norm = np.linalg.norm(disp, axis=1)
+    too_far = disp_norm > 0.016
+    if np.any(too_far):
+        disp[too_far] *= (0.016 / disp_norm[too_far])[:, None]
+    # 2 geçişli 1-halka komşu medyanı aykırı diken temizliği
+    face_active = [int(u) for u in idx if int(u) not in eyeball_set and w[int(u)] > 0.01]
+    for _ in range(2):
+        disp_next = disp.copy()
+        for u in face_active:
+            nbs = [nb for nb, _ in graph[u] if nb not in eyeball_set]
+            if len(nbs) < 3:
+                continue
+            med_d = np.median(disp[nbs], axis=0)
+            jump = float(np.linalg.norm(disp[u] - med_d))
+            if jump > 0.003:
+                disp_next[u] = med_d
+        disp = disp_next
+    completed = flame_fitted.astype(np.float64) + disp
+
+    # Sınır geçiş bandında (0 < w < 0.95) ve göz kapağı kenarında 1 mikro-Laplacian yumuşatma
+    # (burun maskesi w≈1 olduğu için burun keskinliğine dokunulmaz!)
+    nose_set = set(int(i) for i in flame_model.masks.get("nose", []))
     eye_rim_set = set(int(i) for i in flame_model.masks.get("eye_region", [])) - eyeball_set
     smooth_targets = [
         u
