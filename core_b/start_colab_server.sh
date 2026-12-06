@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# Colab Test Günü Başlatıcısı: GPU işçisi (:8001) + Ürün Sunucusu (:8000) + cloudflared tüneli
+# Bulut (Kaggle / Colab) Test Günü Başlatıcısı:
+#   GPU İşçisi (:8001, sıcak B-V) + Ürün Sunucusu (:8000, FastAPI + web/dist) + cloudflared tüneli
 # Kullanım:
 #   bash core_b/start_colab_server.sh b-v
 #   bash core_b/start_colab_server.sh b-p
 
-set -euo pipefail
+set -uo pipefail
 
 MODE="${1:-b-v}"
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -16,24 +17,49 @@ fi
 LOG_DIR="${REPO_ROOT}/.cache/logs"
 mkdir -p "$LOG_DIR"
 
-# Web arayüzü (web/dist) eksikse veya kaynak güncel ise derle / yedekten kopyala
-if [[ ! -f "${REPO_ROOT}/web/dist/index.html" || "${REPO_ROOT}/web/src/main.js" -nt "${REPO_ROOT}/web/dist/index.html" ]]; then
+echo "================================================================"
+echo "[Başlatıcı] REPO=${REPO_ROOT} | MODE=${MODE} | PY=${PY_BIN}"
+echo "================================================================"
+
+# [0/3] Web arayüzü (web/dist): önce npm ile güncel derlemeyi dene, olmazsa dataset yedeğinden kopyala
+NEED_WEB=0
+if [[ ! -f "${REPO_ROOT}/web/dist/index.html" ]]; then
+  NEED_WEB=1
+elif [[ "${REPO_ROOT}/web/src/main.js" -nt "${REPO_ROOT}/web/dist/index.html" ]]; then
+  NEED_WEB=1
+fi
+
+if [[ "$NEED_WEB" -eq 1 ]]; then
+  BUILD_OK=0
   if command -v npm >/dev/null 2>&1; then
-    echo "[0/3] Güncel web arayüzü derleniyor (web/dist)..."
-    (cd "${REPO_ROOT}/web" && ([[ -d node_modules ]] || npm install --silent) && npm run build)
-  elif [[ -n "${HACK_DRIVE_ROOT:-}" && -f "${HACK_DRIVE_ROOT}/web_dist/dist/index.html" ]]; then
-    rm -rf "${REPO_ROOT}/web/dist" && cp -r "${HACK_DRIVE_ROOT}/web_dist/dist" "${REPO_ROOT}/web/dist"
-  elif [[ -n "${HACK_DRIVE_ROOT:-}" && -f "${HACK_DRIVE_ROOT}/web_dist/index.html" ]]; then
-    rm -rf "${REPO_ROOT}/web/dist" && cp -r "${HACK_DRIVE_ROOT}/web_dist" "${REPO_ROOT}/web/dist"
+    echo "[0/3] Güncel web arayüzü derleniyor (Node: $(node -v 2>/dev/null || echo '?'))..."
+    if (cd "${REPO_ROOT}/web" && ([[ -d node_modules ]] || npm install --no-audit --no-fund) && npm run build) > "${LOG_DIR}/web_build.log" 2>&1; then
+      BUILD_OK=1
+      echo "      web/dist başarıyla derlendi."
+    else
+      echo "      [UYARI] npm build başarısız oldu (eski Node olabilir), yedek web_dist kopyalanıyor..."
+      tail -n 10 "${LOG_DIR}/web_build.log" || true
+    fi
+  fi
+  if [[ "$BUILD_OK" -eq 0 ]]; then
+    if [[ -n "${HACK_DRIVE_ROOT:-}" && -f "${HACK_DRIVE_ROOT}/web_dist/dist/index.html" ]]; then
+      rm -rf "${REPO_ROOT}/web/dist" && cp -r "${HACK_DRIVE_ROOT}/web_dist/dist" "${REPO_ROOT}/web/dist"
+      echo "      web/dist yedekten kopyalandı (${HACK_DRIVE_ROOT}/web_dist/dist)."
+    elif [[ -n "${HACK_DRIVE_ROOT:-}" && -f "${HACK_DRIVE_ROOT}/web_dist/index.html" ]]; then
+      rm -rf "${REPO_ROOT}/web/dist" && cp -r "${HACK_DRIVE_ROOT}/web_dist" "${REPO_ROOT}/web/dist"
+      echo "      web/dist yedekten kopyalandı (${HACK_DRIVE_ROOT}/web_dist)."
+    else
+      echo "      [UYARI] web/dist bulunamadı — API yine de çalışacaktır."
+    fi
   fi
 fi
 
-# Eski kalan portları temizle
+# Eski kalan süreçleri temizle
 pkill -f "core_b.worker" 2>/dev/null || true
 pkill -f "product.server" 2>/dev/null || true
 sleep 1
 
-echo "[1/3] Plan B GPU işçisi (:8001, mod=${MODE}) başlatılıyor..."
+echo "[1/3] Plan B GPU işçisi (:8001, mod=${MODE}) başlatılıyor (ön yükleme ~30 sn)..."
 PRELOAD_FLAG=""
 if [[ "$MODE" == "b-v" ]]; then
   PRELOAD_FLAG="--preload"
@@ -44,14 +70,25 @@ PYTHONPATH="$REPO_ROOT" "$PY_BIN" -u -m core_b.worker \
   > "${LOG_DIR}/worker.log" 2>&1 &
 WORKER_PID=$!
 
-# İşçi hazır olana kadar bekle (ön yüklemede ~30-60 sn sürebilir)
+WORKER_OK=0
 for _ in $(seq 1 120); do
+  if ! kill -0 "$WORKER_PID" 2>/dev/null; then
+    echo "[HATA] GPU işçisi erken kapandı! worker.log:"
+    tail -n 40 "${LOG_DIR}/worker.log" || true
+    exit 1
+  fi
   if curl -fsS http://127.0.0.1:8001/health >/dev/null 2>&1; then
     echo "      GPU işçisi hazır: $(curl -fsS http://127.0.0.1:8001/health)"
+    WORKER_OK=1
     break
   fi
   sleep 1
 done
+if [[ "$WORKER_OK" -ne 1 ]]; then
+  echo "[HATA] GPU işçisi 120 sn içinde yanıt vermedi! worker.log:"
+  tail -n 40 "${LOG_DIR}/worker.log" || true
+  exit 1
+fi
 
 echo "[2/3] Ürün sunucusu (:8000, FastAPI + web/dist) başlatılıyor..."
 PYTHONPATH="$REPO_ROOT" "$PY_BIN" -u -m product.server \
@@ -62,23 +99,36 @@ PYTHONPATH="$REPO_ROOT" "$PY_BIN" -u -m product.server \
   > "${LOG_DIR}/server.log" 2>&1 &
 SERVER_PID=$!
 
-for _ in $(seq 1 30); do
+SERVER_OK=0
+for _ in $(seq 1 45); do
+  if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+    echo "[HATA] Ürün sunucusu erken kapandı! server.log:"
+    tail -n 40 "${LOG_DIR}/server.log" || true
+    exit 1
+  fi
   if curl -fsS http://127.0.0.1:8000/api/health >/dev/null 2>&1; then
     echo "      Ürün sunucusu hazır: $(curl -fsS http://127.0.0.1:8000/api/health)"
+    SERVER_OK=1
     break
   fi
   sleep 1
 done
+if [[ "$SERVER_OK" -ne 1 ]]; then
+  echo "[HATA] Ürün sunucusu 45 sn içinde yanıt vermedi! server.log:"
+  tail -n 40 "${LOG_DIR}/server.log" || true
+  exit 1
+fi
 
 echo "[3/3] cloudflared tüneli başlatılıyor..."
-if ! command -v cloudflared >/dev/null 2>&1; then
+CF_BIN="$(command -v cloudflared 2>/dev/null || echo /tmp/cloudflared)"
+if [[ ! -x "$CF_BIN" ]]; then
   curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 \
-    -o /usr/local/bin/cloudflared
-  chmod +x /usr/local/bin/cloudflared
+    -o "$CF_BIN"
+  chmod +x "$CF_BIN"
 fi
 
 trap 'kill "$WORKER_PID" "$SERVER_PID" 2>/dev/null || true' EXIT
 echo "================================================================"
 echo "Aşağıdaki https://*.trycloudflare.com adresini laptop tarayıcısında açın:"
 echo "================================================================"
-cloudflared tunnel --url http://127.0.0.1:8000
+"$CF_BIN" tunnel --no-autoupdate --url http://127.0.0.1:8000
