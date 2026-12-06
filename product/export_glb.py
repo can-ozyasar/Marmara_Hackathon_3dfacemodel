@@ -60,9 +60,11 @@ def export_textured_glb(
 
     indices = np.ascontiguousarray(split_faces.reshape(-1), dtype=np.uint32)
 
-    # PNG dokuyu belleğe kodla
+    # PNG dokuyu belleğe kodla (compress_level=3: kayıpsız + optimize=True'ya göre ~10× hızlı!)
     png_buf = io.BytesIO()
-    Image.fromarray(np.asarray(texture_rgb, dtype=np.uint8)).save(png_buf, format="PNG", optimize=True)
+    Image.fromarray(np.asarray(texture_rgb, dtype=np.uint8)).save(
+        png_buf, format="PNG", compress_level=3
+    )
     png_bytes = png_buf.getvalue()
 
     # Tek binary buffer içinde 4-byte hizalı dilimler

@@ -160,24 +160,35 @@ class PersistentBVEngine:
                 self.mapping = None
 
             # 3. GPU modelleri (tek sefer yüklenir!)
+            import gc
+
             device = "cuda" if torch.cuda.is_available() else "cpu"
+            print("[BV-Warm] 1/3 Pixel3DMM UV ağı yükleniyor...", flush=True)
             self._uv_model = p3dmm_system.load_from_checkpoint(
                 env_paths.CKPT_UV_PRED, strict=False
             ).to(device).eval()
+            print("[BV-Warm] 2/3 facer RetinaFace + FaRL yükleniyor...", flush=True)
             self._face_detector = facer.face_detector("retinaface/mobilenet", device=device)
             self._face_parser = facer.face_parser("farl/celebm/448", device=device)
 
-            if hasattr(vf_mod, "load_vggt"):
+            ckpt = self.vf_dir / "pretrained_weights" / "vggt_weights.pt"
+            print(f"[BV-Warm] 3/3 VGGT-1B yerel ağırlıktan yükleniyor ({ckpt.name})...", flush=True)
+            if ckpt.is_file():
+                from vggt.models.vggt import VGGT  # type: ignore
+
+                m = VGGT()
+                sd = torch.load(str(ckpt), map_location="cpu")
+                m.load_state_dict(sd)
+                del sd
+                gc.collect()
+                self._vggt_model = m.to(device).eval()
+            elif hasattr(vf_mod, "load_vggt"):
                 self._vggt_model = vf_mod.load_vggt()
             elif hasattr(vf_mod, "build_vggt_model"):
                 self._vggt_model = vf_mod.build_vggt_model()
             else:
-                from vggt.models.vggt import VGGT  # type: ignore
-
-                ckpt = str(self.vf_dir / "pretrained_weights" / "vggt_weights.pt")
-                m = VGGT()
-                m.load_state_dict(torch.load(ckpt, map_location="cpu"))
-                self._vggt_model = m.to(device).eval()
+                raise FileNotFoundError(f"VGGT ağırlığı bulunamadı: {ckpt}")
+            print("[BV-Warm] Tüm modeller GPU belleğinde hazır!", flush=True)
         finally:
             os.chdir(prev_cwd)
 

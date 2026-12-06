@@ -85,6 +85,11 @@ def _min_filter_2d(a: np.ndarray, radius: int) -> np.ndarray:
     return out
 
 
+def _erode_mask_2d(mask: np.ndarray, radius: int) -> np.ndarray:
+    """Saf numpy 2D ikili maske aşındırması (ayrılabilir, min-filtre tabanlı)."""
+    if radius <= 0:
+        return mask
+    return _min_filter_2d(mask.astype(np.float32), radius) > 0.5
 def _box_blur(a: np.ndarray, radius: int) -> np.ndarray:
     """Integral görüntü ile hızlı kutu bulanıklığı (2D, float)."""
     if radius <= 0:
@@ -266,10 +271,10 @@ def bake_multiview_texture(
     depth_margin_m: float = 0.004,
     depth_downsample: int = 1,
     angle_power: float = 6.0,
-    neck_soft_y: float = -0.115,
-    neck_drop_y: float = -0.150,
+    neck_soft_y: float = -0.110,
+    neck_drop_y: float = -0.148,
     gutter_px: int = 12,
-    feather_px: int = 20,
+    feather_px: int = 48,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Çoklu fotoğraflardan keskin, dikişsiz 2D UV doku (`(tex_size, tex_size, 3) uint8`) üretir.
 
@@ -349,17 +354,27 @@ def bake_multiview_texture(
         if not np.any(in_bounds):
             continue
 
-        eff_down = max(int(depth_downsample), int(round(max(w, h) / 1024.0)))
+        # Derinlik tamponu ~512 px ölçeğinde 4× hızlıdır; renk örnekleme yine tam çözünürlüklü fotoğraftan yapılır
+        eff_down = max(int(depth_downsample), int(round(max(w, h) / 512.0)))
         z_buf, z_scale = rasterize_camera_depth(v64, f64, K, R, t, w, h, downsample=eff_down)
-        # Siluet/oklüzyon kenarı: komşulukta çok daha yakın bir yüzey varsa güvenilmez
-        z_buf_f = np.where(np.isfinite(z_buf), z_buf, 1e9)
+        # 1) İç oklüzyon kenarı (kulak/burun/çene önü): komşulukta çok daha yakın yüzey varsa reddet
+        fg_mask = np.isfinite(z_buf)
+        z_buf_f = np.where(fg_mask, z_buf, 1e9)
         z_min = _min_filter_2d(z_buf_f, 2)
+        # 2) Dış siluet duvar koruması: arka plan duvarına (`~fg_mask`) çok yakın piksellerde
+        #    çene altı / burun kanadı / kulak kenarına beyaz duvar sızmasını tamamen engelle!
+        sil_hard = _erode_mask_2d(fg_mask, 2)
+        sil_soft = _box_blur(sil_hard.astype(np.float32), 2)
         dh, dw = z_buf.shape
         ib = np.nonzero(in_bounds)[0]
         zu = np.clip(np.round(u[ib] * z_scale).astype(np.int32), 0, dw - 1)
         zv = np.clip(np.round(v_coord[ib] * z_scale).astype(np.int32), 0, dh - 1)
         zi = z[ib]
-        vis = (zi <= z_buf_f[zv, zu] + depth_margin_m) & (zi <= z_min[zv, zu] + 2.5 * depth_margin_m)
+        vis = (
+            sil_hard[zv, zu]
+            & (zi <= z_buf_f[zv, zu] + depth_margin_m)
+            & (zi <= z_min[zv, zu] + 2.5 * depth_margin_m)
+        )
         vis_idx = ib[vis]
         if vis_idx.size == 0:
             continue
@@ -368,13 +383,14 @@ def bake_multiview_texture(
         margin_x = np.minimum(u[vis_idx], (w - 1.0) - u[vis_idx]) / max(1.0, 0.08 * w)
         margin_y = np.minimum(v_coord[vis_idx], (h - 1.0) - v_coord[vis_idx]) / max(1.0, 0.08 * h)
         border_w = np.clip(np.minimum(margin_x, margin_y), 0.0, 1.0)
-        # Yumuşak açı tabanı: 0.15..0.35 arası grazing bölgede ağırlık sıfıra iner (kenar halesi yok)
+        sil_w = _smoothstep(0.35, 0.95, sil_soft[zv[vis], zu[vis]])
+        # Yumuşak açı tabanı: 0.18..0.38 arası grazing bölgede ağırlık sıfıra iner (duvar/kenar halesi yok)
         nd = np.clip(ndotv[vis_idx], 0.0, 1.0)
-        ang_w = np.power(nd, float(angle_power)) * _smoothstep(0.15, 0.35, nd)
+        ang_w = np.power(nd, float(angle_power)) * _smoothstep(0.18, 0.38, nd)
         ba_mult = 1.0 if bool(cam.get("ba_refined", True)) else 0.30
         is_true_front = front_cam_img is not None and str(cam["image"]) == front_cam_img
         eff_kind = "front" if is_true_front else kind
-        w_view = (ang_w * border_w * _KIND_BOOST.get(eff_kind, 1.0) * ba_mult).astype(np.float64)
+        w_view = (ang_w * border_w * sil_w * _KIND_BOOST.get(eff_kind, 1.0) * ba_mult).astype(np.float64)
         if front_cam_img is not None and not is_true_front:
             eb_sub = is_eyeball_tex[vis_idx]
             if np.any(eb_sub):
@@ -483,18 +499,33 @@ def bake_multiview_texture(
 
     # ------------------------------------------------------------------ 6. 3D harmonik dolgu
     vcol, vw_obs = _splat_to_vertices(tri_vid, b, obs_vals, has_color.astype(np.float64), n_verts)
-    # Vertex çevresindeki texel'lerin çoğu gözlenmişse "bilinen" say
+    # Sınırdaki gerçek cilt piksellerini hemen yakala (`0.25`) ki boyun/kulak geçişinde ton farkı olmasın
     _, v_tot = _splat_to_vertices(tri_vid, b, obs_vals, np.ones(n_tex), n_verts)
-    v_known = vw_obs > 0.6 * np.maximum(v_tot, 1e-12)
-    vcol_filled = graph.harmonic_fill(vcol, v_known, smooth_iters=400)
+    v_known = vw_obs > 0.25 * np.maximum(v_tot, 1e-12)
+    vcol_filled = graph.harmonic_fill(vcol, v_known, smooth_iters=180)
     diffused = _interp_from_vertices(tri_vid, b, vcol_filled)
 
-    # Gözlenen ↔ doldurulan sınırında UV uzayında yumuşak tüy (feather)
+    # Gözlenen ↔ doldurulan sınırında geniş 3-geçişli Gaussian tüy (boyun/kulak arkası geçişi görünmez!)
     cov_img = np.zeros((tex_size, tex_size), dtype=np.float32)
     cov_img[valid_uv] = has_color.astype(np.float32)
-    blurred = _box_blur(_box_blur(cov_img, max(1, feather_px // 2)), max(1, feather_px // 2))
-    alpha = _smoothstep(0.55, 0.98, blurred[valid_uv]) * has_color
+    f_r = max(2, int(round(feather_px * (tex_size / 2048.0) / 3.0)))
+    blurred = _box_blur(_box_blur(_box_blur(cov_img, f_r), f_r), f_r)
+    alpha = _smoothstep(0.50, 0.99, blurred[valid_uv]) * has_color
     final_vals = alpha[:, None] * obs_vals + (1.0 - alpha[:, None]) * diffused
+
+    # Alt görünüm (A4): görülemeyen derin burun deliği içini doğal anatomik gölgeyle yumuşak koyulaştır
+    nostril_cav = (
+        (alpha < 0.35)
+        & (tex_pos[:, 1] > -0.036)
+        & (tex_pos[:, 1] < -0.008)
+        & (np.abs(tex_pos[:, 0]) > 0.003)
+        & (np.abs(tex_pos[:, 0]) < 0.020)
+        & (tex_pos[:, 2] > 0.048)
+        & (tex_nrm[:, 1] < -0.25)
+    )
+    if np.any(nostril_cav):
+        cav_shade = 0.42 + 0.58 * np.clip(alpha[nostril_cav] / 0.35, 0.0, 1.0)
+        final_vals[nostril_cav] *= cav_shade[:, None]
 
     tex = np.zeros((tex_size, tex_size, 3), dtype=np.uint8)
     tex[valid_uv] = np.clip(final_vals, 0.0, 255.0).astype(np.uint8)
