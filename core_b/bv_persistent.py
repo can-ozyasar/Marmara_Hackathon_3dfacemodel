@@ -454,7 +454,10 @@ class PersistentBVEngine:
                 return_loss_record=True,
             )
             if round_idx < n_iters_topba - 1:
-                extrinsic_cur, intrinsic_cur = vf.extract_extri_intri_from_reconstruction(reconstruction)
+                next_ext, next_int = vf.extract_extri_intri_from_reconstruction(reconstruction)
+                if len(next_ext) != len(trk_ba):
+                    break
+                extrinsic_cur, intrinsic_cur = next_ext, next_int
                 points_seed = v_largesteps
 
         exts, ints = vf.extract_extri_intri_from_reconstruction(reconstruction)

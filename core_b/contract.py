@@ -23,7 +23,7 @@ EXPECTED_NUM_VERTS = 5023
 EXPECTED_NUM_FACES = 9976
 
 VALID_CORES = frozenset({"A", "B-P", "B-V", "H"})
-VALID_KINDS = frozenset({"front", "right45", "left45", "right90", "left90", "video"})
+VALID_KINDS = frozenset({"front", "right45", "left45", "right90", "left90", "extra", "video"})
 VALID_SCALE_SOURCES = frozenset({"iris", "model"})
 
 

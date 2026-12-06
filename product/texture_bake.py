@@ -465,7 +465,10 @@ def bake_multiview_texture(
         vw = views[i]
         tv = tri_vid[vw["idx"]]
         bb = b[vw["idx"]]
-        v_mean, v_w = _splat_to_vertices(tv, bb, vw["col"].astype(np.float64), vw["w"], n_verts)
+        step = 4 if tv.shape[0] > 200_000 else 1
+        v_mean, v_w = _splat_to_vertices(
+            tv[::step], bb[::step], vw["col"][::step].astype(np.float64), vw["w"][::step], n_verts
+        )
         if rank > 0 and comp_w.max() > 0:
             comp_mean = comp_acc / np.maximum(comp_w, 1e-12)[:, None]
             ov = (v_w > 0.03 * v_w.max()) & (comp_w > 0.03 * comp_w.max())
@@ -480,7 +483,9 @@ def bake_multiview_texture(
                 lg = np.clip(lg, np.log(0.72), np.log(1.38))
                 gain_tex = np.exp(_interp_from_vertices(tv, bb, lg)).astype(np.float32)
                 vw["col"] = np.clip(vw["col"] * gain_tex, 0.0, 255.0)
-                v_mean, v_w = _splat_to_vertices(tv, bb, vw["col"].astype(np.float64), vw["w"], n_verts)
+                v_mean, v_w = _splat_to_vertices(
+                    tv[::step], bb[::step], vw["col"][::step].astype(np.float64), vw["w"][::step], n_verts
+                )
         comp_acc += v_mean * v_w[:, None]
         comp_w += v_w
 
@@ -498,9 +503,14 @@ def bake_multiview_texture(
     obs_vals[has_color] = accum_c[has_color] / accum_w[has_color, None]
 
     # ------------------------------------------------------------------ 6. 3D harmonik dolgu
-    vcol, vw_obs = _splat_to_vertices(tri_vid, b, obs_vals, has_color.astype(np.float64), n_verts)
+    hstep = 2 if n_tex > 400_000 else 1
+    vcol, vw_obs = _splat_to_vertices(
+        tri_vid[::hstep], b[::hstep], obs_vals[::hstep], has_color[::hstep].astype(np.float64), n_verts
+    )
     # Sınırdaki gerçek cilt piksellerini hemen yakala (`0.25`) ki boyun/kulak geçişinde ton farkı olmasın
-    _, v_tot = _splat_to_vertices(tri_vid, b, obs_vals, np.ones(n_tex), n_verts)
+    _, v_tot = _splat_to_vertices(
+        tri_vid[::hstep], b[::hstep], obs_vals[::hstep], np.ones(tri_vid[::hstep].shape[0]), n_verts
+    )
     v_known = vw_obs > 0.25 * np.maximum(v_tot, 1e-12)
     vcol_filled = graph.harmonic_fill(vcol, v_known, smooth_iters=180)
     diffused = _interp_from_vertices(tri_vid, b, vcol_filled)
