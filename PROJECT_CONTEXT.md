@@ -32,11 +32,27 @@
 - Her geçilen kapıda `git tag` atılır (`b-g1`, `b-g2`, `b-v1`, `b-t1`, `v1.0-freeze`) ve `docs/decisions.md` güncellenir.
 
 ## Mevcut Durum
-- **Tarih/Saat:** 5 Aralık 2026, ~20:35
-- **Faz:** Faz 1–4 kodlaması tamamlandı (tam bağımsız uçtan uca Plan B):
-  - `assets/flame/`: 6 FLAME zip doğrulandı (`flame2023_open.npz`, `flame_uv.npz` 161 KB, `FLAME_masks.pkl`, `mediapipe_landmark_embedding.npz`, `FLAME2023_no_jaw` topoloji farkı `0.0000 mm`).
-  - `core_b/`: `contract.py`, `camera_utils.py`, `recover_cameras.py`, `validate_contract.py`, `complete_head.py`, `p3dmm_to_contract.py`, `run_bp.py`, `run_bv.py`, `worker.py`, `setup_cloud.sh`, `start_colab_server.sh`, `smoke_test.py`.
-  - `product/`: `inputs.py`, `quality.py`, `frames.py`, `flame_io.py`, `raster.py`, `texture_bake.py`, `scale.py`, `export_glb.py`, `server.py`.
-  - `assets/tools.json`, `tools/build_regions.py`, `tools/vertex_picker.html`, `assets/template/{anchors,regions,mirror,split_map}.json`, `scripts/run_test_person.sh`.
-  - `web/`: Tam yerel paketli Three.js + jsPDF klinik arayüzü (F1–F19).
-- **Sıradaki Adım:** Faz 5 — Geliştirme fotoğraflarının çekimi + Colab A100/L4 üzerinde `setup_cloud.sh` ile B-P / B-V çalıştırma, hız optimizasyonu (`< 1 dk`) ve tam prova.
+- **Tarih/Saat:** 6 Aralık 2026, ~03:20
+- **Faz:** V4 Stüdyo Kalitesi (`core-b` dalında tüm kodlar güncel ve testli):
+  - **Otomatik testler:** `pytest core_b/tests` **11/11**, `cd web && npm test` **18/18** (gerçek 5023 FLAME üzerinde mm/derece doğruluğu, simetri, 0 NaN, 0 ters üçgen).
+  - **B-V (Hızlı Ana Motor — VGGTFace + FLAME Tam Kafa):** Kaggle T4 üzerinde uçtan uca doğrulandı (`TopBA 0.297 px`, `interior_mean_err = 0.004 mm`). `bv_persistent.py` + `run_fast_bv.py` ile modeller GPU'da tek kez yüklenip sıcak olarak birden çok kişi işlenebilir.
+  - **B-P (Yavaş Yedek Motor — Pixel3DMM):** `run_bp.py` + `p3dmm_to_contract.py` + `worker.py` otomatik fallback hazır; henüz B-V ile canlı yan yana GLB kıyası yapılmadı (GPU PC'de `kisi_0` üzerinde ilk kıyas yapılacak).
+  - **V4 Doku Pişirme (`product/texture_bake.py`):** 2048² UV, 3D 5023-vertex harmonik dolgu (arka kafa/ense dikiş sıçraması `27.5 → 0.89`), siluet derinlik kenarı reddi + UV gutter, mesh üzerinde düşük frekanslı pozlama eşitleme, göz küresi UV adası sızıntı koruması, boyun/çene altı yaka bastırma, 3D kamera merkezinden otomatik ön fotoğraf tespiti.
+  - **Girdi Dayanıklılığı (`product/inputs.py`):** 200 MP Samsung Ultra (`Image.MAX_IMAGE_PIXELS = None`), `.HEIC/.heic`, 10+ açılı zaman damgalı fotoğraflar (`extra_files`) ve `.MOV/.mp4` video kare seçimi (`CAP_PROP_ORIENTATION_AUTO=1`).
+  - **Web Arayüzü (`web/`):** 360° klinik stüdyo ışığı, 8× anizotropik doku filtresi, 12 burun aracı, yan yana / perde / ısı haritası / PDF + GLB dışa aktarma.
+- **Git'te Olmayan (Yerel GPU PC'ye Taşınacak) Dosyalar:**
+  - `assets/flame/` (`flame2023_open.npz`, `flame_uv.npz`, `FLAME_masks.pkl`, `mediapipe_landmark_embedding.npz`, `FLAME2020/`, `FLAME2023/`)
+  - Kişi fotoğrafları / videoları (`son fotolar.zip` vb.)
+  - Model ağırlıkları (`uv.ckpt`, `normals.ckpt`, `vggt_weights.pt` — `setup_cloud.sh --with-bv` Hugging Face'ten otomatik indirir).
+- **GPU'lu PC'de Hızlı Kurulum (Linux / WSL2):**
+  1. `git clone -b core-b https://github.com/can-ozyasar/Marmara_Hackathon_3dfacemodel.git && cd Marmara_Hackathon_3dfacemodel`
+  2. FLAME dosyalarını `assets/flame/` içine kopyala (veya `HACK_DRIVE_ROOT=...` ile göster).
+  3. `bash core_b/setup_cloud.sh --with-bv` (veya sistemde conda/CUDA varsa `/opt/p3dmm` içine kurar).
+  4. `cd web && npm install && npm run build && mkdir -p dist/assets/template && cp ../assets/tools.json dist/assets/ && cp ../assets/template/*.json dist/assets/template/`
+  5. Test: `PYTHONPATH=. pytest -v core_b/tests` ve `cd web && npm test`.
+  6. Sıcak B-V üretimi: `/opt/p3dmm/bin/python -m core_b.run_fast_bv --flame-dir assets/flame --inputs-dir <inputs_dir> --out-dir out/fast --tag v4`
+  7. Tam web sunucu + GPU işçi: `bash core_b/start_colab_server.sh` (veya iki terminalde `worker.py` + `product/server.py`).
+- **Sıradaki Adımlar (GPU PC):**
+  1. `son fotolar` (4 kişi × 10 açı + `.mp4`) üzerinde `B-V` ve `B-P` yan yana kalite + sıcak süre (`< 1 dk`) ölçümü → `docs/benchmark.md` güncellemesi.
+  2. Canlı web uygulamasında (`product/server.py` + `core_b/worker.py`) uçtan uca foto yükleme → GLB → burun araçları → PDF/GLB indirme tam provası.
+  3. `12:30` kod dondurma öncesi `git tag v1.0-freeze` ve son kontrol.
