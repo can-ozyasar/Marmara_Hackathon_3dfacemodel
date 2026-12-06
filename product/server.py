@@ -259,18 +259,23 @@ async def api_reconstruct(
         ("right90", right90),
         ("left90", left90),
     ):
-        if uf is None:
+        if uf is None or not uf.filename:
+            continue
+        raw_bytes = await uf.read()
+        if not raw_bytes:
             continue
         suffix = Path(uf.filename or f"{slot}.jpg").suffix or ".jpg"
         dst = raw_dir / f"{slot}{suffix}"
-        dst.write_bytes(await uf.read())
+        dst.write_bytes(raw_bytes)
         slot_files[slot] = dst
 
     video_path: Optional[Path] = None
     if video is not None and video.filename:
-        vsuf = Path(video.filename).suffix or ".mp4"
-        video_path = raw_dir / f"video{vsuf}"
-        video_path.write_bytes(await video.read())
+        v_bytes = await video.read()
+        if v_bytes:
+            vsuf = Path(video.filename).suffix or ".mp4"
+            video_path = raw_dir / f"video{vsuf}"
+            video_path.write_bytes(v_bytes)
 
     # Süre yükleme bittiği an başlar (upload_done — ortak_sozlesme.md §5.3)
     t_upload_done = time.perf_counter()
@@ -355,7 +360,7 @@ def main() -> None:
     parser.add_argument("--flame-dir", default=str(REPO_ROOT / "assets" / "flame"))
     parser.add_argument("--core-dir", default=None, help="Bulutta üretilmiş hazır core/ klasörü yedeği")
     parser.add_argument("--face-landmarker", default=None)
-    parser.add_argument("--tex-size", type=int, default=1024)
+    parser.add_argument("--tex-size", type=int, default=2048)
     args = parser.parse_args()
 
     CONFIG["core"] = args.core

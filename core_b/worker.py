@@ -8,6 +8,7 @@ denetler ve seçilen aday (`b-v`) başarısız olursa otomatik olarak güvenli y
 from __future__ import annotations
 
 import argparse
+import gc
 import time
 from pathlib import Path
 from typing import Any, Dict, Optional
@@ -70,7 +71,7 @@ def reconstruct(req: ReconstructRequest) -> Dict[str, Any]:
                         engine.reconstruct(
                             inputs_dir=req.inputs_dir,
                             core_dir=req.core_dir,
-                            max_views=12,
+                            max_views=10,
                             n_iters_topba=2,
                         )
                     except Exception:
@@ -79,6 +80,7 @@ def reconstruct(req: ReconstructRequest) -> Dict[str, Any]:
                             inputs_dir=req.inputs_dir,
                             core_dir=req.core_dir,
                             flame_dir=STATE["flame_dir"],
+                            max_views=10,
                             timeout_s=min(req.timeout_s, 300.0),
                             face_landmarker_model=STATE["face_landmarker"],
                         )
@@ -87,6 +89,7 @@ def reconstruct(req: ReconstructRequest) -> Dict[str, Any]:
                         inputs_dir=req.inputs_dir,
                         core_dir=req.core_dir,
                         flame_dir=STATE["flame_dir"],
+                        max_views=10,
                         timeout_s=min(req.timeout_s, 300.0),
                         face_landmarker_model=STATE["face_landmarker"],
                     )
@@ -113,6 +116,15 @@ def reconstruct(req: ReconstructRequest) -> Dict[str, Any]:
             )
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Çekirdek hatası ({used_mode}): {exc}")
+    finally:
+        gc.collect()
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
 
     # Çıktıyı ürün katmanına vermeden önce otomatik sözleşme kapısından geçir
     person_dir = Path(req.core_dir).parent
