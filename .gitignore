@@ -1,5 +1,12 @@
 # KVKK — Yüz fotoğrafları, videolar ve üretilen çıktılar ASLA repoya girmez
-data/
+# (Yalnızca klasör yapısını gösteren README.md ve .gitkeep tutulur)
+data/*
+!data/photos/
+data/photos/*
+!data/photos/README.md
+!data/photos/kisi_0/
+data/photos/kisi_0/*
+!data/photos/kisi_0/.gitkeep
 out/
 *.jpg
 *.jpeg
@@ -24,8 +31,16 @@ out/
 third_party/
 
 # Model ağırlıkları ve FLAME şablon dosyaları (yeniden dağıtılamaz / çok büyük)
+# (Yalnızca klasör yerini gösteren README.md ve .gitkeep tutulur)
 assets/weights/
-assets/flame/
+assets/flame/*
+!assets/flame/README.md
+!assets/flame/FLAME2020/
+assets/flame/FLAME2020/*
+!assets/flame/FLAME2020/.gitkeep
+!assets/flame/FLAME2023/
+assets/flame/FLAME2023/*
+!assets/flame/FLAME2023/.gitkeep
 *.ckpt
 *.pth
 *.pt
