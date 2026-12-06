@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import argparse
+import gc
 import json
 import os
 import sys
@@ -21,6 +22,17 @@ from pathlib import Path
 from typing import Any, Dict, List
 
 import numpy as np
+
+
+def _free_gpu_cache() -> None:
+    gc.collect()
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
 
 ENV_PY_CANDIDATES = (
     os.environ.get("HACK_ENV_PREFIX", "/opt/p3dmm") + "/bin/python",
@@ -61,6 +73,7 @@ def main() -> int:
         default="auto",
         help="auto: sıcak motoru dener, hata olursa kanıtlanmış run_bv_pipeline'a düşer",
     )
+    ap.add_argument("--skip-existing", action="store_true", help="GLB zaten varsa atla")
     args = ap.parse_args()
     _ensure_gpu_env()
 
@@ -96,8 +109,10 @@ def main() -> int:
                 if args.engine == "persistent":
                     raise
                 traceback.print_exc()
-                print("[fast] Sıcak motor hatası -> run_bv_pipeline yedeği", flush=True)
+                print("[fast] Sıcak motor hatası -> VRAM temizlenip run_bv_pipeline yedeğine düşülüyor", flush=True)
+                del engine
                 engine = None
+                _free_gpu_cache()
         from core_b.run_bv import run_bv_pipeline
 
         run_bv_pipeline(
@@ -106,6 +121,7 @@ def main() -> int:
         )
         return "subprocess"
 
+    args.out_dir.mkdir(parents=True, exist_ok=True)
     atlas = Path(args.flame_dir) / f"uv_atlas_cache_{args.tex_size}.npz"
     report: List[Dict[str, Any]] = []
     for in_dir in args.inputs_dir:
@@ -113,43 +129,65 @@ def main() -> int:
         person_out = args.out_dir / name
         core_dir = person_out / "core"
         person_out.mkdir(parents=True, exist_ok=True)
+        glb = person_out / f"{name}_bv_{args.tag}_before.glb"
+
+        if args.skip_existing and glb.is_file():
+            row = {"person": name, "status": "skipped_existing", "glb": str(glb)}
+            report.append(row)
+            print(f"[fast] {json.dumps(row, ensure_ascii=False)}", flush=True)
+            continue
 
         t_all = time.perf_counter()
-        t = time.perf_counter()
-        used = run_core(in_dir, core_dir)
-        t_core = time.perf_counter() - t
+        try:
+            t = time.perf_counter()
+            used = run_core(in_dir, core_dir)
+            t_core = time.perf_counter() - t
 
-        t = time.perf_counter()
-        mesh = np.load(core_dir / "mesh.npz")
-        cams = json.loads((core_dir / "cameras.json").read_text(encoding="utf-8"))
-        tex, cov = bake_multiview_texture(
-            mesh["verts"], mesh["faces"], fm.vt, fm.ft, cams, in_dir,
-            tex_size=args.tex_size, atlas_cache_path=atlas,
-        )
-        t_tex = time.perf_counter() - t
+            t = time.perf_counter()
+            mesh = np.load(core_dir / "mesh.npz")
+            cams = json.loads((core_dir / "cameras.json").read_text(encoding="utf-8"))
+            tex, cov = bake_multiview_texture(
+                mesh["verts"], mesh["faces"], fm.vt, fm.ft, cams, in_dir,
+                tex_size=args.tex_size, atlas_cache_path=atlas,
+            )
+            t_tex = time.perf_counter() - t
 
-        t = time.perf_counter()
-        glb = person_out / f"{name}_bv_{args.tag}_before.glb"
-        export_textured_glb(glb, mesh["verts"], mesh["faces"], fm.vt, fm.ft, tex)
-        t_glb = time.perf_counter() - t
-        total = time.perf_counter() - t_all
+            t = time.perf_counter()
+            export_textured_glb(glb, mesh["verts"], mesh["faces"], fm.vt, fm.ft, tex)
+            t_glb = time.perf_counter() - t
+            total = time.perf_counter() - t_all
 
-        row = {
-            "person": name,
-            "engine": used,
-            "core_s": round(t_core, 2),
-            "texture_s": round(t_tex, 2),
-            "glb_s": round(t_glb, 2),
-            "total_warm_s": round(total, 2),
-            "coverage": round(float(cov.mean()), 3),
-            "glb": str(glb),
-        }
+            row = {
+                "person": name,
+                "status": "ok",
+                "engine": used,
+                "n_views": len(cams),
+                "core_s": round(t_core, 2),
+                "texture_s": round(t_tex, 2),
+                "glb_s": round(t_glb, 2),
+                "total_warm_s": round(total, 2),
+                "coverage": round(float(cov.mean()), 3),
+                "size_mb": round(glb.stat().st_size / 1e6, 2),
+                "glb": str(glb),
+            }
+        except Exception as exc:
+            traceback.print_exc()
+            row = {
+                "person": name,
+                "status": "error",
+                "error": f"{type(exc).__name__}: {exc}",
+                "total_warm_s": round(time.perf_counter() - t_all, 2),
+            }
+        finally:
+            _free_gpu_cache()
+
         report.append(row)
         print(f"[fast] {json.dumps(row, ensure_ascii=False)}", flush=True)
+        (args.out_dir / "fast_report.json").write_text(
+            json.dumps({"load_s": round(t_load, 2), "runs": report}, indent=2, ensure_ascii=False),
+            encoding="utf-8",
+        )
 
-    (args.out_dir / "fast_report.json").write_text(
-        json.dumps({"load_s": round(t_load, 2), "runs": report}, indent=2, ensure_ascii=False), encoding="utf-8"
-    )
     return 0
 
 
