@@ -64,7 +64,7 @@ def main() -> int:
     ap.add_argument("--inputs-dir", type=Path, action="append", required=True)
     ap.add_argument("--out-dir", type=Path, default=Path("out/fast"))
     ap.add_argument("--tex-size", type=int, default=2048)
-    ap.add_argument("--max-views", type=int, default=12)
+    ap.add_argument("--max-views", type=int, default=10)
     ap.add_argument("--n-iters-topba", type=int, default=2)
     ap.add_argument("--tag", type=str, default="v4")
     ap.add_argument(

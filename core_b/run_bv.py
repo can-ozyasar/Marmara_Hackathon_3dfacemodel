@@ -20,7 +20,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 from PIL import Image
@@ -295,60 +295,24 @@ def _load_nostril_indices(anchors_path: Optional[Path | str]) -> Optional[List[i
     return [int(i) for i in reg] if isinstance(reg, list) and reg else None
 
 
-def run_bv_pipeline(
-    inputs_dir: Path | str,
-    core_dir: Path | str,
-    flame_dir: Path | str,
+def _run_vggtface_with_fallback(
+    py: str,
+    vf_dir: Path,
+    pre_dir: Path,
     *,
-    vggtface_root: Optional[Path | str] = None,
-    anchors_path: Optional[Path | str] = None,
-    mapping_cache_path: Optional[Path | str] = None,
-    max_views: int = 16,
-    knn: int = 5,
-    mx_reproj_error: float = 8.0,
-    n_iters_topba: int = 2,
-    timeout_s: float = 300.0,
-    face_landmarker_model: Optional[Path | str] = None,
-) -> Path:
-    """VGGTFace + FLAME 2023 Open tam kafa tamamlama uçtan uca hattı."""
-    import trimesh
+    knn: int,
+    mx_reproj_error: float,
+    n_iters_topba: int,
+    timeout_s: float,
+) -> Tuple[int, Optional[str]]:
+    """`vggtface_infer.py`'yi çalıştırır; 2. TopBA turu çökerse aynı `pre_dir` üstünde 1-tur ile kurtarır."""
+    attempts = [max(1, int(n_iters_topba))]
+    if attempts[0] > 1:
+        attempts.append(1)
 
-    repo_root = Path(__file__).resolve().parent.parent
-    vf_dir = Path(vggtface_root) if vggtface_root else (repo_root / "third_party" / "vggtface")
-    if not vf_dir.is_dir():
-        raise FileNotFoundError(f"VGGTFace klasörü yok: {vf_dir}. `setup_cloud.sh --with-bv` çalıştırın.")
-
-    apply_vggtface_patches(vf_dir)
-
-    views = load_inputs_manifest(inputs_dir, max_views=max_views)
-    flame = FlameModel.from_assets(flame_dir)
-    timings: Dict[str, float] = {}
-    warnings: List[Dict[str, Any]] = []
-    t0_all = time.perf_counter()
-
-    with tempfile.TemporaryDirectory(prefix="bv_run_") as tmp:
-        tmp_path = Path(tmp)
-        crop_dir = tmp_path / "cropped_pngs"
-        pre_dir = tmp_path / "preprocessed"
-
-        t0 = time.perf_counter()
-        boxes = _stage_head_centered_crops(
-            views, crop_dir, crop_size=518, face_landmarker_model=face_landmarker_model
-        )
-        timings["crop"] = time.perf_counter() - t0
-
-        py = sys.executable
-        t0 = time.perf_counter()
-        subprocess.run(
-            [py, "preprocess.py", "--image_folder", str(crop_dir), "--output_folder", str(pre_dir)],
-            cwd=str(vf_dir),
-            timeout=max(30.0, timeout_s * 0.5),
-            check=True,
-        )
-        timings["preprocess"] = time.perf_counter() - t0
-
-        t0 = time.perf_counter()
-        subprocess.run(
+    last_tail = ""
+    for n_it in attempts:
+        proc = subprocess.run(
             [
                 py,
                 "vggtface_infer.py",
@@ -359,147 +323,248 @@ def run_bv_pipeline(
                 "--mx_reproj_error",
                 str(mx_reproj_error),
                 "--n_iters_topBA",
-                str(n_iters_topba),
+                str(n_it),
             ],
             cwd=str(vf_dir),
             timeout=max(30.0, timeout_s * 0.5),
-            check=True,
+            capture_output=True,
+            text=True,
         )
-        timings["infer"] = time.perf_counter() - t0
+        if proc.stdout:
+            print(proc.stdout[-2000:], flush=True)
+        if proc.returncode == 0:
+            return n_it, None
+        tail = "\n".join((proc.stderr or proc.stdout or "").splitlines()[-25:])
+        last_tail = tail
+        print(f"[B-V UYARI] vggtface_infer (n_iters={n_it}) hata verdi:\n{tail}", flush=True)
+    return 0, last_tail
 
-        bv_out_npz = pre_dir / "plan_b_bv_outputs.npz"
-        ba_names: List[str] = []
-        ba_ids: Optional[np.ndarray] = None
-        vggt_exts: Optional[np.ndarray] = None
-        vggt_ints: Optional[np.ndarray] = None
-        tmpl_uvs: Optional[np.ndarray] = None
-        if bv_out_npz.is_file():
-            bv_data = np.load(bv_out_npz, allow_pickle=True)
-            src_verts = np.asarray(bv_data["v_largesteps"], dtype=np.float64)
-            tmpl_verts = np.asarray(bv_data["template_vertices"], dtype=np.float64)
-            src_faces = np.asarray(bv_data["template_faces"], dtype=np.int64)
-            exts = np.asarray(bv_data["extrinsics"], dtype=np.float64)
-            ints = np.asarray(bv_data["intrinsics"], dtype=np.float64)
-            if "template_uvs" in bv_data:
-                tmpl_uvs = np.asarray(bv_data["template_uvs"], dtype=np.float64)
-            if "ba_image_names" in bv_data:
-                ba_names = [str(x) for x in bv_data["ba_image_names"].tolist()]
-            if "ba_image_ids" in bv_data:
-                ba_ids = np.asarray(bv_data["ba_image_ids"], dtype=np.int64)
-            if "vggt_extrinsics" in bv_data and "vggt_intrinsics" in bv_data:
-                vggt_exts = np.asarray(bv_data["vggt_extrinsics"], dtype=np.float64)
-                vggt_ints = np.asarray(bv_data["vggt_intrinsics"], dtype=np.float64)
-        else:
-            result_ply = pre_dir / "result.ply"
-            if not result_ply.is_file():
-                raise FileNotFoundError(f"VGGTFace çıktı üretmedi: {bv_out_npz} veya {result_ply}")
-            res_mesh = trimesh.load(str(result_ply), process=False)
-            src_verts = np.asarray(res_mesh.vertices, dtype=np.float64)
-            tmpl_verts = src_verts
-            src_faces = np.asarray(res_mesh.faces, dtype=np.int64)
-            exts, ints = None, None
 
-        # Barisentrik şablon eşlemesi (UV uzayında dönme/ölçekten bağımsız kesin eşleme!)
-        t0 = time.perf_counter()
-        cache_p = Path(mapping_cache_path) if mapping_cache_path else (repo_root / "assets" / "template" / "bv_face_mapping.npz")
-        if cache_p.is_file():
-            mapping = BarycentricFaceMapping.load(cache_p)
-        else:
-            face_idx = flame.masks.get("face", np.arange(flame.v_template.shape[0], dtype=np.int32))
-            if tmpl_uvs is not None and flame.vt is not None and flame.ft is not None:
-                mapping = build_uv_barycentric_face_mapping(
-                    flame, face_idx, tmpl_uvs, tmpl_verts, src_faces
-                )
-            else:
-                mapping = build_barycentric_face_mapping(
-                    flame.v_template, face_idx, tmpl_verts, src_faces, max_match_dist_m=0.012
-                )
-            print(
-                f"[B-V Mapping] matched={len(mapping.flame_vertex_indices)} FLAME face verts, "
-                f"mean_3d_err={mapping.mean_dist_mm:.3f}mm, max={mapping.max_dist_mm:.3f}mm"
+def run_bv_pipeline(
+    inputs_dir: Path | str,
+    core_dir: Path | str,
+    flame_dir: Path | str,
+    *,
+    vggtface_root: Optional[Path | str] = None,
+    anchors_path: Optional[Path | str] = None,
+    mapping_cache_path: Optional[Path | str] = None,
+    max_views: int = 10,
+    knn: int = 5,
+    mx_reproj_error: float = 8.0,
+    n_iters_topba: int = 2,
+    timeout_s: float = 300.0,
+    face_landmarker_model: Optional[Path | str] = None,
+) -> Path:
+    """VGGTFace + FLAME 2023 Open tam kafa tamamlama uçtan uca hattı.
+
+    T4 (16 GB VRAM) koruması: 12-16 görüşte OOM/BA hatası olursa otomatik olarak daha az
+    görüşle (önce 10, sonra 7 net fotoğraf) yeniden dener ve kesin hata nedenini raporlar.
+    """
+    import trimesh
+
+    repo_root = Path(__file__).resolve().parent.parent
+    vf_dir = Path(vggtface_root) if vggtface_root else (repo_root / "third_party" / "vggtface")
+    if not vf_dir.is_dir():
+        raise FileNotFoundError(f"VGGTFace klasörü yok: {vf_dir}. `setup_cloud.sh --with-bv` çalıştırın.")
+
+    apply_vggtface_patches(vf_dir)
+
+    all_views = load_inputs_manifest(inputs_dir, max_views=max_views)
+    flame = FlameModel.from_assets(flame_dir)
+    timings: Dict[str, float] = {}
+    warnings: List[Dict[str, Any]] = []
+    t0_all = time.perf_counter()
+
+    # İlk deneme başarısız olursa (örn. 16 GB T4 VRAM OOM) görüş sayısını kademeli indir
+    view_budgets = [len(all_views)]
+    for cap in (10, 7):
+        if len(all_views) > cap and cap not in view_budgets:
+            view_budgets.append(cap)
+
+    last_err_tail = ""
+    for attempt_idx, budget in enumerate(view_budgets):
+        views = all_views[:budget]
+        with tempfile.TemporaryDirectory(prefix="bv_run_") as tmp:
+            tmp_path = Path(tmp)
+            crop_dir = tmp_path / "cropped_pngs"
+            pre_dir = tmp_path / "preprocessed"
+
+            t0 = time.perf_counter()
+            boxes = _stage_head_centered_crops(
+                views, crop_dir, crop_size=518, face_landmarker_model=face_landmarker_model
             )
-            mapping.save(cache_p)
+            timings["crop"] = time.perf_counter() - t0
 
-        # Ham VGGTFace mesh'ini de teşhis için core_dir yanına kopyala
-        raw_ply_src = pre_dir / "result.ply"
-        if raw_ply_src.is_file():
-            Path(core_dir).mkdir(parents=True, exist_ok=True)
-            (Path(core_dir) / "raw_vggtface.ply").write_bytes(raw_ply_src.read_bytes())
+            py = sys.executable
+            t0 = time.perf_counter()
+            subprocess.run(
+                [py, "preprocess.py", "--image_folder", str(crop_dir), "--output_folder", str(pre_dir)],
+                cwd=str(vf_dir),
+                timeout=max(30.0, timeout_s * 0.5),
+                check=True,
+            )
+            timings["preprocess"] = time.perf_counter() - t0
 
-        nostril_idx = _load_nostril_indices(
-            anchors_path or (repo_root / "assets" / "template" / "anchors.json")
-        )
-        completed = complete_head_from_face_mesh(
-            flame,
-            src_verts,
-            src_faces,
-            mapping,
-            blend_band_m=0.018,
-            n_betas=50,
-            reg_lambda=5e-3,
-            nostril_vertex_indices=None,  # İlk yüksek çözünürlüklü kırpımda burun deliklerini olduğu gibi gözlemle
-        )
-        print(
-            f"[B-V CompleteHead] interior_mean_err={completed.interior_mean_err_mm:.3f}mm, "
-            f"sigma={completed.sigma:.4f}"
-        )
-        timings["complete_head"] = time.perf_counter() - t0
-
-        # Kameralar: TopBA sonrası düşen görüşleri ön-BA 12 kameradan Umeyama ile BA uzayına hizala!
-        t0 = time.perf_counter()
-        cameras: List[Dict[str, Any]] = []
-        if exts is not None and ints is not None:
-            if vggt_exts is not None and vggt_ints is not None and len(vggt_exts) == len(views):
-                full_exts, full_ints, ba_refined = align_and_match_ba_cameras(
-                    vggt_exts, vggt_ints, exts, ints
-                )
-                print(
-                    f"[B-V Cameras] BA refined {int(ba_refined.sum())}/{len(views)} views: "
-                    f"{np.nonzero(ba_refined)[0].tolist()}"
-                )
-            else:
-                # Yedek: vggt_exts boyutu eşleşmiyorsa yalnızca BA kameralarını ilk eşleşenlere ata
-                full_exts = np.zeros((len(views), 3, 4), dtype=np.float64)
-                full_ints = np.zeros((len(views), 3, 3), dtype=np.float64)
-                ba_refined = np.zeros(len(views), dtype=bool)
-                for k in range(min(len(views), len(exts))):
-                    full_exts[k] = exts[k, :3, :4]
-                    full_ints[k] = ints[k, :3, :3]
-                    ba_refined[k] = True
-
-            for i, view in enumerate(views):
-                if not ba_refined[i] and np.allclose(full_ints[i], 0.0):
+            t0 = time.perf_counter()
+            used_iters, err_tail = _run_vggtface_with_fallback(
+                py,
+                vf_dir,
+                pre_dir,
+                knn=knn,
+                mx_reproj_error=mx_reproj_error,
+                n_iters_topba=n_iters_topba,
+                timeout_s=timeout_s,
+            )
+            timings["infer"] = time.perf_counter() - t0
+            if err_tail is not None:
+                last_err_tail = err_tail
+                if attempt_idx + 1 < len(view_budgets):
+                    print(
+                        f"[B-V Retry] {budget} görüşle başarısız -> {view_budgets[attempt_idx + 1]} görüş ile yeniden deneniyor...",
+                        flush=True,
+                    )
                     continue
-                ext_i, int_i = full_exts[i], full_ints[i]
-                K_orig = uncrop_intrinsics(int_i, boxes[view.image], target_size=518)
-                R_new, t_new = transform_camera_similarity(
-                    ext_i[:3, :3], ext_i[:3, 3], completed.sigma, completed.Q, completed.T
+                raise RuntimeError(
+                    f"vggtface_infer.py başarısız (views={budget}):\n{last_err_tail}"
                 )
-                cameras.append(
-                    {
-                        "image": view.image,
-                        "width": view.width,
-                        "height": view.height,
-                        "K": K_orig.tolist(),
-                        "R": R_new.tolist(),
-                        "t": t_new.tolist(),
-                        "kind": view.kind,
-                        "ba_refined": bool(ba_refined[i]),
-                    }
+            if used_iters != n_iters_topba:
+                warnings.append(
+                    {"code": "topba_fallback_1iter", "message_tr": f"TopBA 1 tur ile tamamlandı ({budget} görüş)."}
+                )
+            if budget < len(all_views):
+                warnings.append(
+                    {"code": "view_budget_reduced", "message_tr": f"VRAM koruması ile {budget}/{len(all_views)} görüş kullanıldı."}
                 )
 
-        if not cameras:
-            emb_path = Path(flame_dir) / "mediapipe_landmark_embedding.npz"
-            if face_landmarker_model is not None and emb_path.is_file():
-                from core_b.recover_cameras import recover_cameras_for_views
-
-                cameras, pnp_warns = recover_cameras_for_views(
-                    completed.verts, completed.faces, views, emb_path, face_landmarker_model
-                )
-                warnings.extend(pnp_warns)
+            bv_out_npz = pre_dir / "plan_b_bv_outputs.npz"
+            ba_names: List[str] = []
+            ba_ids: Optional[np.ndarray] = None
+            vggt_exts: Optional[np.ndarray] = None
+            vggt_ints: Optional[np.ndarray] = None
+            tmpl_uvs: Optional[np.ndarray] = None
+            if bv_out_npz.is_file():
+                bv_data = np.load(bv_out_npz, allow_pickle=True)
+                src_verts = np.asarray(bv_data["v_largesteps"], dtype=np.float64)
+                tmpl_verts = np.asarray(bv_data["template_vertices"], dtype=np.float64)
+                src_faces = np.asarray(bv_data["template_faces"], dtype=np.int64)
+                exts = np.asarray(bv_data["extrinsics"], dtype=np.float64)
+                ints = np.asarray(bv_data["intrinsics"], dtype=np.float64)
+                if "template_uvs" in bv_data:
+                    tmpl_uvs = np.asarray(bv_data["template_uvs"], dtype=np.float64)
+                if "ba_image_names" in bv_data:
+                    ba_names = [str(x) for x in bv_data["ba_image_names"].tolist()]
+                if "ba_image_ids" in bv_data:
+                    ba_ids = np.asarray(bv_data["ba_image_ids"], dtype=np.int64)
+                if "vggt_extrinsics" in bv_data and "vggt_intrinsics" in bv_data:
+                    vggt_exts = np.asarray(bv_data["vggt_extrinsics"], dtype=np.float64)
+                    vggt_ints = np.asarray(bv_data["vggt_intrinsics"], dtype=np.float64)
             else:
-                raise RuntimeError("B-V kameraları kaydedilemedi ve PnP yedeği yapılandırılmamış.")
-        timings["cameras"] = time.perf_counter() - t0
+                result_ply = pre_dir / "result.ply"
+                if not result_ply.is_file():
+                    raise FileNotFoundError(f"VGGTFace çıktı üretmedi: {bv_out_npz} veya {result_ply}")
+                res_mesh = trimesh.load(str(result_ply), process=False)
+                src_verts = np.asarray(res_mesh.vertices, dtype=np.float64)
+                tmpl_verts = src_verts
+                src_faces = np.asarray(res_mesh.faces, dtype=np.int64)
+                exts, ints = None, None
+
+            # Barisentrik şablon eşlemesi (UV uzayında dönme/ölçekten bağımsız kesin eşleme!)
+            t0 = time.perf_counter()
+            cache_p = Path(mapping_cache_path) if mapping_cache_path else (repo_root / "assets" / "template" / "bv_face_mapping.npz")
+            if cache_p.is_file():
+                mapping = BarycentricFaceMapping.load(cache_p)
+            else:
+                face_idx = flame.masks.get("face", np.arange(flame.v_template.shape[0], dtype=np.int32))
+                if tmpl_uvs is not None and flame.vt is not None and flame.ft is not None:
+                    mapping = build_uv_barycentric_face_mapping(
+                        flame, face_idx, tmpl_uvs, tmpl_verts, src_faces
+                    )
+                else:
+                    mapping = build_barycentric_face_mapping(
+                        flame.v_template, face_idx, tmpl_verts, src_faces, max_match_dist_m=0.012
+                    )
+                print(
+                    f"[B-V Mapping] matched={len(mapping.flame_vertex_indices)} FLAME face verts, "
+                    f"mean_3d_err={mapping.mean_dist_mm:.3f}mm, max={mapping.max_dist_mm:.3f}mm"
+                )
+                mapping.save(cache_p)
+
+            raw_ply_src = pre_dir / "result.ply"
+            if raw_ply_src.is_file():
+                Path(core_dir).mkdir(parents=True, exist_ok=True)
+                (Path(core_dir) / "raw_vggtface.ply").write_bytes(raw_ply_src.read_bytes())
+
+            completed = complete_head_from_face_mesh(
+                flame,
+                src_verts,
+                src_faces,
+                mapping,
+                blend_band_m=0.018,
+                n_betas=50,
+                reg_lambda=5e-3,
+                nostril_vertex_indices=None,
+            )
+            print(
+                f"[B-V CompleteHead] interior_mean_err={completed.interior_mean_err_mm:.3f}mm, "
+                f"sigma={completed.sigma:.4f}"
+            )
+            timings["complete_head"] = time.perf_counter() - t0
+
+            # Kameralar: TopBA sonrası düşen görüşleri ön-BA kameralardan Umeyama ile BA uzayına hizala!
+            t0 = time.perf_counter()
+            cameras: List[Dict[str, Any]] = []
+            if exts is not None and ints is not None:
+                if vggt_exts is not None and vggt_ints is not None and len(vggt_exts) == len(views):
+                    full_exts, full_ints, ba_refined = align_and_match_ba_cameras(
+                        vggt_exts, vggt_ints, exts, ints
+                    )
+                    print(
+                        f"[B-V Cameras] BA refined {int(ba_refined.sum())}/{len(views)} views: "
+                        f"{np.nonzero(ba_refined)[0].tolist()}"
+                    )
+                else:
+                    full_exts = np.zeros((len(views), 3, 4), dtype=np.float64)
+                    full_ints = np.zeros((len(views), 3, 3), dtype=np.float64)
+                    ba_refined = np.zeros(len(views), dtype=bool)
+                    for k in range(min(len(views), len(exts))):
+                        full_exts[k] = exts[k, :3, :4]
+                        full_ints[k] = ints[k, :3, :3]
+                        ba_refined[k] = True
+
+                for i, view in enumerate(views):
+                    if not ba_refined[i] and np.allclose(full_ints[i], 0.0):
+                        continue
+                    ext_i, int_i = full_exts[i], full_ints[i]
+                    K_orig = uncrop_intrinsics(int_i, boxes[view.image], target_size=518)
+                    R_new, t_new = transform_camera_similarity(
+                        ext_i[:3, :3], ext_i[:3, 3], completed.sigma, completed.Q, completed.T
+                    )
+                    cameras.append(
+                        {
+                            "image": view.image,
+                            "width": view.width,
+                            "height": view.height,
+                            "K": K_orig.tolist(),
+                            "R": R_new.tolist(),
+                            "t": t_new.tolist(),
+                            "kind": view.kind,
+                            "ba_refined": bool(ba_refined[i]),
+                        }
+                    )
+
+            if not cameras:
+                emb_path = Path(flame_dir) / "mediapipe_landmark_embedding.npz"
+                if face_landmarker_model is not None and emb_path.is_file():
+                    from core_b.recover_cameras import recover_cameras_for_views
+
+                    cameras, pnp_warns = recover_cameras_for_views(
+                        completed.verts, completed.faces, views, emb_path, face_landmarker_model
+                    )
+                    warnings.extend(pnp_warns)
+                else:
+                    raise RuntimeError("B-V kameraları kaydedilemedi ve PnP yedeği yapılandırılmamış.")
+            timings["cameras"] = time.perf_counter() - t0
+            break
 
     timings["total"] = time.perf_counter() - t0_all
     return save_core_outputs(
