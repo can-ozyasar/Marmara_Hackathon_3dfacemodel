@@ -17,28 +17,115 @@ Tek port (`http://localhost:8000` veya Colab cloudflared tüneli) üzerinden:
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import shutil
+import tempfile
 import threading
 import time
 import urllib.request
 import uuid
+import zipfile
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
-from fastapi import FastAPI, File, HTTPException, UploadFile
-from fastapi.responses import FileResponse
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from PIL import Image
 
 from core_b.camera_utils import estimate_intrinsics_from_exif
 from core_b.contract import save_core_outputs
 from product.export_glb import export_textured_glb
-from product.flame_io import FlameModel
+from product.flame_io import FlameModel, build_uv_seam_split_table
 from product.inputs import prepare_inputs_dir
 from product.quality import check_inputs_quality
 from product.scale import calibrate_scale_with_iris
 from product.texture_bake import bake_multiview_texture
+
+_LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+STAGE_TR = {
+    "kalite": "Fotoğraflar kontrol ediliyor...",
+    "kareler": "Video kareleri seçiliyor...",
+    "cekirdek": "3D kafa geometrisi hesaplanıyor...",
+    "doku": "Fotoğraflardan 2048² ten dokusu giydiriliyor...",
+    "disa_aktarma": "3D model hazırlanıyor...",
+}
+
+
+def _normalize_warnings(warns: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    out: List[Dict[str, Any]] = []
+    for w in warns or []:
+        item = dict(w)
+        item.setdefault("image", "all")
+        item.setdefault("blocking", bool(item.get("fatal", False)))
+        out.append(item)
+    return out
+
+
+def _write_mesh_json_and_texture(
+    person_dir: Path,
+    verts: np.ndarray,
+    faces: np.ndarray,
+    vt: np.ndarray,
+    ft: np.ndarray,
+    tex_rgb: np.ndarray,
+) -> Tuple[Path, Path]:
+    v_map, vt_map, split_faces = build_uv_seam_split_table(
+        np.asarray(faces, dtype=np.int32), np.asarray(ft, dtype=np.int32)
+    )
+    uv_raw = np.asarray(vt, dtype=np.float32)
+    uv_img = np.empty((len(vt_map), 2), dtype=np.float32)
+    uv_img[:, 0] = uv_raw[vt_map, 0]
+    uv_img[:, 1] = 1.0 - uv_raw[vt_map, 1]
+
+    mesh_json_path = person_dir / "mesh.json"
+    mesh_payload = {
+        "verts": np.round(np.asarray(verts, dtype=np.float32).reshape(-1), 6).tolist(),
+        "vmapping": v_map.astype(int).tolist(),
+        "uv": np.round(uv_img.reshape(-1), 6).tolist(),
+        "faces": split_faces.astype(int).reshape(-1).tolist(),
+    }
+    mesh_json_path.write_text(json.dumps(mesh_payload, separators=(",", ":")), encoding="utf-8")
+
+    tex_path = person_dir / "texture.png"
+    Image.fromarray(np.asarray(tex_rgb, dtype=np.uint8)).save(
+        tex_path, format="PNG", compress_level=3
+    )
+    return mesh_json_path, tex_path
+
+
+def _build_obj_zip(person_dir: Path) -> Path:
+    zip_path = person_dir / "model_obj.zip"
+    if zip_path.is_file():
+        return zip_path
+    mesh_p = person_dir / "mesh.json"
+    tex_p = person_dir / "texture.png"
+    if not mesh_p.is_file() or not tex_p.is_file():
+        raise HTTPException(status_code=404, detail="OBJ üretmek için mesh/doku bulunamadı")
+    d = json.loads(mesh_p.read_text(encoding="utf-8"))
+    verts = np.asarray(d["verts"], dtype=np.float32).reshape(-1, 3)
+    vmap = np.asarray(d["vmapping"], dtype=np.int32)
+    uv = np.asarray(d["uv"], dtype=np.float32).reshape(-1, 2)
+    faces = np.asarray(d["faces"], dtype=np.int32).reshape(-1, 3)
+
+    obj_lines = ["mtllib model.mtl", "usemtl skin"]
+    for x, y, z in verts:
+        obj_lines.append(f"v {x:.6f} {y:.6f} {z:.6f}")
+    for u, v in uv:
+        obj_lines.append(f"vt {u:.6f} {1.0 - v:.6f}")
+    for a, b, c in faces:
+        va, vb, vc = int(vmap[a]) + 1, int(vmap[b]) + 1, int(vmap[c]) + 1
+        obj_lines.append(f"f {va}/{a+1} {vb}/{b+1} {vc}/{c+1}")
+
+    mtl = "newmtl skin\nKa 1 1 1\nKd 1 1 1\nKs 0 0 0\nmap_Kd texture.png\n"
+    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("model.obj", "\n".join(obj_lines) + "\n")
+        zf.writestr("model.mtl", mtl)
+        zf.write(tex_p, arcname="texture.png")
+    return zip_path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -86,7 +173,7 @@ def _call_gpu_worker(inputs_dir: Path, core_dir: Path, mode: str) -> Dict[str, A
         }
     ).encode("utf-8")
     req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"}, method="POST")
-    with urllib.request.urlopen(req, timeout=540) as resp:
+    with _LOCAL_OPENER.open(req, timeout=540) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
 
@@ -201,6 +288,17 @@ def _run_job_pipeline(
         _update_job(job_id, stage="disa_aktarma", progress=0.90)
         glb_path = person_dir / "model.glb"
         export_textured_glb(glb_path, verts, faces, fm.vt, fm.ft, tex_rgb)
+        mesh_json_path, tex_path = _write_mesh_json_and_texture(
+            person_dir, verts, faces, fm.vt, fm.ft, tex_rgb
+        )
+
+        core_meta = {}
+        meta_p = core_dir / "meta.json"
+        if meta_p.is_file():
+            try:
+                core_meta = json.loads(meta_p.read_text(encoding="utf-8"))
+            except Exception:
+                core_meta = {}
 
         elapsed = round(time.perf_counter() - JOBS[job_id]["_t0"], 2)
         _update_job(
@@ -209,9 +307,18 @@ def _run_job_pipeline(
             stage="disa_aktarma",
             progress=1.0,
             elapsed_s=elapsed,
-            warnings=all_warnings,
+            warnings=_normalize_warnings(all_warnings),
             scale_source=scale_src,
             model_path=str(glb_path),
+            mesh_json_path=str(mesh_json_path),
+            texture_path=str(tex_path),
+            person_dir=str(person_dir),
+            meta={
+                "core": core_meta.get("core", CONFIG["core"]),
+                "model": "FLAME 2023 Open + VGGTFace V4.2",
+                "timings_s": core_meta.get("timings_s", {"total": elapsed}),
+                "views": [{"name": e["image"], "kind": e["kind"]} for e in entries],
+            },
         )
     except Exception as exc:
         elapsed = round(time.perf_counter() - JOBS[job_id]["_t0"], 2)
@@ -230,18 +337,68 @@ def api_health() -> Dict[str, Any]:
     worker_info: Dict[str, Any] = {}
     if not worker_ok:
         try:
-            with urllib.request.urlopen(CONFIG["worker_url"].rstrip("/") + "/health", timeout=2) as r:
+            with _LOCAL_OPENER.open(CONFIG["worker_url"].rstrip("/") + "/health", timeout=2) as r:
                 worker_info = json.loads(r.read().decode("utf-8"))
                 worker_ok = bool(worker_info.get("ready"))
         except Exception as exc:
             worker_info = {"error": str(exc)}
+    with JOBS_LOCK:
+        queued = sum(1 for j in JOBS.values() if j.get("status") in ("queued", "running"))
     return {
         "ok": True,
+        "ready": worker_ok,
+        "queued": queued,
         "core": CONFIG["core"],
         "flame_loaded": FLAME_CACHE is not None,
         "worker_ready": worker_ok,
         "worker": worker_info,
     }
+
+
+@app.get("/api/template")
+def api_template() -> FileResponse:
+    p = REPO_ROOT / "assets" / "template" / "arayuz_template.json"
+    if not p.is_file():
+        raise HTTPException(status_code=404, detail="assets/template/arayuz_template.json bulunamadı")
+    return FileResponse(str(p), media_type="application/json")
+
+
+@app.post("/api/check")
+async def api_check(
+    kind: str = Form(...),
+    image: UploadFile = File(...),
+) -> Dict[str, Any]:
+    raw = await image.read()
+    if not raw:
+        return {
+            "ok": False,
+            "warnings": [{"code": "empty", "image": kind, "message_tr": "Boş dosya seçildi.", "blocking": True}],
+        }
+    with tempfile.TemporaryDirectory(prefix="chk_") as td:
+        td_p = Path(td)
+        suf = Path(image.filename or f"{kind}.jpg").suffix or ".jpg"
+        src = td_p / f"src{suf}"
+        src.write_bytes(raw)
+        try:
+            if kind in ("front", "right45", "left45", "right90", "left90"):
+                entries, p_warn = prepare_inputs_dir({kind: src}, td_p / "in", max_side_px=1024)
+            else:
+                entries, p_warn = prepare_inputs_dir({}, td_p / "in", extra_files=[src], max_side_px=1024)
+            q_warn, fatal = check_inputs_quality(td_p / "in", entries)
+            warns = _normalize_warnings(p_warn + q_warn)
+            return {"ok": not fatal, "warnings": warns}
+        except Exception as exc:
+            return {
+                "ok": False,
+                "warnings": [
+                    {
+                        "code": "decode_error",
+                        "image": image.filename or kind,
+                        "message_tr": f"Fotoğraf okunamadı ({exc}).",
+                        "blocking": True,
+                    }
+                ],
+            }
 
 
 @app.post("/api/reconstruct")
@@ -327,14 +484,31 @@ def api_job_status(job_id: str) -> Dict[str, Any]:
             if job["status"] in ("queued", "running")
             else job["elapsed_s"]
         )
+        stg = str(job.get("stage", "kalite"))
         return {
+            "id": job_id,
             "status": job["status"],
-            "stage": job["stage"],
+            "stage": stg,
+            "stage_tr": STAGE_TR.get(stg, stg),
             "progress": job["progress"],
             "elapsed_s": elapsed,
-            "warnings": job["warnings"],
+            "warnings": _normalize_warnings(job.get("warnings", [])),
             "error": job.get("error"),
+            "meta": job.get("meta"),
         }
+
+
+@app.delete("/api/jobs/{job_id}")
+def api_job_delete(job_id: str) -> Dict[str, bool]:
+    with JOBS_LOCK:
+        job = JOBS.pop(job_id, None)
+    if job and job.get("person_dir"):
+        shutil.rmtree(Path(job["person_dir"]), ignore_errors=True)
+    else:
+        p = Path(CONFIG["out_root"]) / f"job_{job_id}"
+        if p.is_dir():
+            shutil.rmtree(p, ignore_errors=True)
+    return {"ok": True}
 
 
 @app.get("/api/jobs/{job_id}/model.glb")
@@ -344,6 +518,34 @@ def api_job_model(job_id: str) -> FileResponse:
     if job is None or job.get("status") != "done" or not job.get("model_path"):
         raise HTTPException(status_code=404, detail="Model henüz hazır değil")
     return FileResponse(job["model_path"], media_type="model/gltf-binary", filename=f"{job_id}_before.glb")
+
+
+@app.get("/api/jobs/{job_id}/mesh.json")
+def api_job_mesh_json(job_id: str) -> FileResponse:
+    with JOBS_LOCK:
+        job = JOBS.get(job_id)
+    if job is None or job.get("status") != "done" or not job.get("mesh_json_path"):
+        raise HTTPException(status_code=404, detail="Mesh henüz hazır değil")
+    return FileResponse(job["mesh_json_path"], media_type="application/json")
+
+
+@app.get("/api/jobs/{job_id}/texture.png")
+def api_job_texture(job_id: str) -> FileResponse:
+    with JOBS_LOCK:
+        job = JOBS.get(job_id)
+    if job is None or job.get("status") != "done" or not job.get("texture_path"):
+        raise HTTPException(status_code=404, detail="Doku henüz hazır değil")
+    return FileResponse(job["texture_path"], media_type="image/png")
+
+
+@app.get("/api/jobs/{job_id}/model_obj.zip")
+def api_job_obj_zip(job_id: str) -> FileResponse:
+    with JOBS_LOCK:
+        job = JOBS.get(job_id)
+    if job is None or job.get("status") != "done" or not job.get("person_dir"):
+        raise HTTPException(status_code=404, detail="Model henüz hazır değil")
+    zp = _build_obj_zip(Path(job["person_dir"]))
+    return FileResponse(str(zp), media_type="application/zip", filename=f"{job_id}_obj.zip")
 
 
 def mount_static_assets() -> None:
