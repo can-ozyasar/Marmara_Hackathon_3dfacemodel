@@ -1,0 +1,30 @@
+# Yüz fotoğrafları ve çıktılar asla repoya girmez (KVKK)
+data/
+out/
+*.jpg
+*.jpeg
+*.png
+!web/**/*.png
+!docs/**/*.png
+*.heic
+*.heif
+*.mp4
+*.mov
+*.webm
+
+# Ortam ve önbellek
+.venv/
+.cache/
+__pycache__/
+*.pyc
+.pytest_cache/
+web/node_modules/
+web/dist/
+
+# Ağırlıklar ve FLAME (lisans gereği; README'deki adımlarla indirilir)
+assets/weights/
+assets/flame/
+assets/template/dev_head_model.npz
+assets/template/canonical_face_model.obj
+assets/template/template_verts.json
+third_party/
