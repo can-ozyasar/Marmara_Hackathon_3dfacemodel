@@ -13,14 +13,14 @@ import {
   mapFlame5023ToSplit,
 } from './tools.js';
 
-// F10: 6 standart klinik kamera açısı (FLAME kanonik uzayı: x sağ, y yukarı, z öne)
+// F10: 6 standart klinik kamera açısı (FLAME kanonik uzayı: x sol, -x sağ, y yukarı, z öne)
 const CAMERA_VIEWS = {
-  front: { label: 'Ön (0°)', dir: [0, 0, 1] },
-  right45: { label: 'Sağ Çapraz (+45°)', dir: [-Math.SQRT1_2, 0, Math.SQRT1_2] },
-  right_profile: { label: 'Sağ Profil (+90°)', dir: [-1, 0, 0] },
-  left45: { label: 'Sol Çapraz (−45°)', dir: [Math.SQRT1_2, 0, Math.SQRT1_2] },
-  left_profile: { label: 'Sol Profil (−90°)', dir: [1, 0, 0] },
-  bottom: { label: 'Alt Görünüm', dir: [0, -0.96, 0.28] },
+  front: { label: 'Ön (0°)', dir: [0, 0.02, 1], radiusMult: 1.12, focus: 'face' },
+  right45: { label: 'Sağ Çapraz (+45°)', dir: [-0.707, 0.02, 0.707], radiusMult: 1.14, focus: 'face' },
+  right_profile: { label: 'Sağ Profil (+90°)', dir: [-0.995, 0.02, 0.09], radiusMult: 1.16, focus: 'face' },
+  left45: { label: 'Sol Çapraz (−45°)', dir: [0.707, 0.02, 0.707], radiusMult: 1.14, focus: 'face' },
+  left_profile: { label: 'Sol Profil (−90°)', dir: [0.995, 0.02, 0.09], radiusMult: 1.16, focus: 'face' },
+  bottom: { label: 'Alt Görünüm', dir: [0, -0.78, 0.625], radiusMult: 0.92, focus: 'nose' },
 };
 
 const STAGE_LABELS_TR = {
@@ -113,16 +113,18 @@ function createScene() {
 const sceneBefore = createScene();
 const sceneAfter = createScene();
 const camera = new THREE.PerspectiveCamera(32, 1, 0.01, 10);
-const targetCenter = new THREE.Vector3(0, -0.01, 0.02);
-const CAM_DIST = 0.56;
-camera.position.set(0, -0.01, 0.02 + CAM_DIST);
+const targetCenter = new THREE.Vector3(0, 0.0, 0.03);
+const noseFocus = new THREE.Vector3(0, -0.015, 0.075);
+let headRadius = 0.135;
+const CAM_DIST = 0.62;
+camera.position.set(0, 0.0, 0.03 + CAM_DIST);
 
 const controls = new OrbitControls(camera, canvas);
 controls.enableDamping = true;
 controls.dampingFactor = 0.08;
 controls.target.copy(targetCenter);
 controls.minDistance = 0.22;
-controls.maxDistance = 1.4;
+controls.maxDistance = 1.6;
 
 let meshBefore = null;
 let meshAfter = null;
@@ -130,6 +132,27 @@ let origMaterialAfter = null;
 let heatmapMaterialAfter = null;
 let measureLinesGroup = new THREE.Group();
 sceneAfter.add(measureLinesGroup);
+
+function getActiveAspect() {
+  const w = Math.max(1, viewportWrap.clientWidth || 1);
+  const h = Math.max(1, viewportWrap.clientHeight || 1);
+  return state.viewMode === 'side' ? (w * 0.5) / h : w / h;
+}
+
+function computeViewPose(viewKey, aspect = getActiveAspect()) {
+  const cfg = CAMERA_VIEWS[viewKey] || CAMERA_VIEWS.front;
+  const focus = cfg.focus === 'nose' ? noseFocus : targetCenter;
+  const dirVec = new THREE.Vector3(cfg.dir[0], cfg.dir[1], cfg.dir[2]).normalize();
+
+  const vHalf = THREE.MathUtils.degToRad(camera.fov * 0.5);
+  const hHalf = Math.atan(Math.tan(vHalf) * Math.max(0.4, aspect));
+  const minHalf = Math.min(vHalf, hHalf);
+  const fitR = headRadius * (cfg.radiusMult ?? 1.12);
+  const dist = Math.max(0.36, Math.min(1.25, fitR / Math.sin(minHalf)));
+
+  const endPos = focus.clone().addScaledVector(dirVec, dist);
+  return { focus: focus.clone(), endPos, dist };
+}
 
 // Yumuşak kamera geçiş animasyonu (F7 & F10)
 let camAnim = null;
@@ -140,15 +163,10 @@ function setCameraView(viewKey, instant = false) {
   document.querySelectorAll('.view-btn').forEach((b) => {
     b.classList.toggle('active', b.dataset.view === viewKey);
   });
-  const dist = camera.position.distanceTo(controls.target) || CAM_DIST;
-  const endPos = new THREE.Vector3(
-    targetCenter.x + cfg.dir[0] * dist,
-    targetCenter.y + cfg.dir[1] * dist,
-    targetCenter.z + cfg.dir[2] * dist,
-  );
+  const { focus, endPos } = computeViewPose(viewKey);
   if (instant) {
     camera.position.copy(endPos);
-    controls.target.copy(targetCenter);
+    controls.target.copy(focus);
     controls.update();
     camAnim = null;
   } else {
@@ -156,7 +174,7 @@ function setCameraView(viewKey, instant = false) {
       startPos: camera.position.clone(),
       endPos,
       startTarget: controls.target.clone(),
-      endTarget: targetCenter.clone(),
+      endTarget: focus,
       t0: performance.now(),
       duration: 380,
     };
@@ -400,11 +418,33 @@ async function loadGlbFromBlob(blob, filename = 'kisi1_before.glb') {
   }
   state.current5023 = new Float32Array(state.base5023);
 
-  // Otomatik merkezleme ve hizalama
+  // Otomatik yüz & burun merkezleme (profil ve alt görünümde burun/yüz daima ekran ortasında)
   geomBefore.computeBoundingBox();
-  const center = new THREE.Vector3();
-  geomBefore.boundingBox.getCenter(center);
-  targetCenter.copy(center);
+  const bb = geomBefore.boundingBox;
+  const bbCenter = new THREE.Vector3();
+  const bbSize = new THREE.Vector3();
+  bb.getCenter(bbCenter);
+  bb.getSize(bbSize);
+  headRadius = Math.max(0.11, Math.max(bbSize.x, bbSize.y * 0.92, bbSize.z) * 0.52);
+
+  if (state.base5023 && state.anchors) {
+    const nas = getAnchorPos(state.base5023, state.anchors, 'nasion');
+    const pro = getAnchorPos(state.base5023, state.anchors, 'pronasale');
+    const sub = getAnchorPos(state.base5023, state.anchors, 'subnasale');
+    // Alt görünüm doğrudan burun tabanı / deliklerine odaklanır
+    noseFocus.set(
+      (pro[0] + sub[0]) * 0.5,
+      (pro[1] + sub[1]) * 0.5,
+      (pro[2] + sub[2]) * 0.5,
+    );
+    // Ön/çapraz/profil görünümler yüz+burun merkezine odaklanır (kafa arkası değil!)
+    const faceMidY = (nas[1] + sub[1]) * 0.5;
+    const faceMidZ = bbCenter.z * 0.35 + pro[2] * 0.65;
+    targetCenter.set((nas[0] + pro[0]) * 0.5, faceMidY, faceMidZ);
+  } else {
+    targetCenter.set(bbCenter.x, bbCenter.y + bbSize.y * 0.08, bbCenter.z + bbSize.z * 0.22);
+    noseFocus.set(bbCenter.x, bbCenter.y + bbSize.y * 0.02, bb.max.z - 0.015);
+  }
   setCameraView('front', true);
 
   emptyState.classList.add('hidden');
@@ -515,7 +555,8 @@ function renderSixViewSheetCanvas() {
   ctx2d.font = '14px system-ui, sans-serif';
   ctx2d.fillText(`Tarih: ${new Date().toLocaleString('tr-TR')}  ·  Model: ${state.modelName}`, 24, 56);
 
-  const offCam = new THREE.PerspectiveCamera(32, cellW / (cellH - 32), 0.01, 10);
+  const offAspect = cellW / (cellH - 32);
+  const offCam = new THREE.PerspectiveCamera(32, offAspect, 0.01, 10);
   const savedSize = new THREE.Vector2();
   renderer.getSize(savedSize);
   renderer.setScissorTest(false);
@@ -523,12 +564,9 @@ function renderSixViewSheetCanvas() {
 
   keys.forEach((vk, i) => {
     const cfg = CAMERA_VIEWS[vk];
-    offCam.position.set(
-      targetCenter.x + cfg.dir[0] * CAM_DIST,
-      targetCenter.y + cfg.dir[1] * CAM_DIST,
-      targetCenter.z + cfg.dir[2] * CAM_DIST,
-    );
-    offCam.lookAt(targetCenter);
+    const { focus, endPos } = computeViewPose(vk, offAspect);
+    offCam.position.copy(endPos);
+    offCam.lookAt(focus);
     const row = Math.floor(i / 2);
     const colBase = (i % 2) * 2;
 
@@ -574,6 +612,8 @@ function bindUI() {
       badgeBefore.classList.toggle('hidden', !isCompare);
       badgeAfter.classList.toggle('hidden', !isCompare);
       curtainDivider.classList.toggle('hidden', state.viewMode !== 'curtain');
+      // Yan yana moda geçince daralan kadraja göre kamerayı otomatik sığdır
+      setCameraView(state.activeView, false);
     });
   });
 
